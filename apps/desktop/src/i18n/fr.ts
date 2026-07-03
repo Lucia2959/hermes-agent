@@ -66,7 +66,7 @@ export const fr: Translations = {
       loadingSettings: 'Chargement des paramètres Hermes',
       loadingSessions: 'Chargement des sessions récentes',
       startingDesktopConnection: 'Démarrage de la connexion bureau',
-      startingHermesDesktop: 'Démarrage de Hermes Desktop…'
+      startingHermesDesktop: 'Lancement de Hermes Desktop…'
     },
     connectingPrefix: 'CONN',
     connectingTail: 'EXION',
@@ -269,8 +269,8 @@ export const fr: Translations = {
       'composer.mention': 'Référencer fichiers, dossiers, URLs',
       'composer.slash': 'Palette de commandes slash',
       'composer.help': 'Aide rapide',
-      'composer.history': 'Parcourir le popover / historique',
-      'composer.cancel': 'Fermer le popover · annuler l\'exécution'
+      'composer.history': 'Parcourir la fenêtre contextuelle / historique',
+      'composer.cancel': 'Fermer la fenêtre contextuelle · annuler l\'exécution'
     }
   },
 
@@ -781,7 +781,7 @@ export const fr: Translations = {
         'Hermes Desktop démarre sa propre passerelle locale par défaut. Utilisez une passerelle distante pour contrôler un backend Hermes déjà en cours d\'exécution sur une autre machine ou derrière un proxy de confiance. Choisissez un profil ci-dessous pour lui attribuer son propre hôte distant.',
       appliesTo: 'S\'applique à',
       allProfiles: 'Tous les profils',
-      defaultConnection: 'Connexion par défaut pour chaque profil sans sa propre substitution.',
+      defaultConnection: 'Connexion par défaut pour chaque profil sans son propre remplacement.',
       profileConnection: profile =>
         `Connexion utilisée uniquement quand « ${profile} » est le profil actif. Réglez sur Local pour hériter de la connexion par défaut.`,
       envOverrideTitle: 'Des variables d\'environnement contrôlent cette session de bureau.',
@@ -1683,7 +1683,7 @@ export const fr: Translations = {
   composer: {
     message: 'Message',
     wakingProfile: profile => `Réveil de ${profile}…`,
-    placeholderStarting: 'Démarrage de Hermes...',
+    placeholderStarting: 'Lancement de Hermes...',
     placeholderReconnecting: 'Reconnexion à Hermes…',
     placeholderFollowUp: 'Envoyer un suivi',
     newSessionPlaceholders: [
@@ -1747,8 +1747,8 @@ export const fr: Translations = {
       'composer.sendNewline': 'envoyer · Maj+Entrée pour nouvelle ligne',
       'composer.sendQueued': 'envoyer le prochain tour en file',
       'keybinds.openPanel': 'tous les raccourcis clavier',
-      'composer.cancel': 'fermer le popover · annuler l\'exécution',
-      'composer.history': 'parcourir le popover / historique'
+      'composer.cancel': 'fermer la fenêtre contextuelle · annuler l\'exécution',
+      'composer.history': 'parcourir la fenêtre contextuelle / historique'
     },
     attachUrlTitle: 'Joindre une URL',
     attachUrlDesc: 'Hermes récupérera la page et l\'inclura comme contexte pour ce tour.',
@@ -1963,7 +1963,7 @@ export const fr: Translations = {
     headerTitle: 'Configurons Hermes Agent',
     headerDesc: 'Connectez un fournisseur de modèle pour commencer à discuter. La plupart des options se font en un clic.',
     preparingInstall: 'Hermes termine l\'installation. Cela prend généralement moins d\'une minute au premier lancement.',
-    starting: 'Démarrage de Hermes…',
+    starting: 'Lancement de Hermes…',
     lookingUpProviders: 'Recherche des fournisseurs...',
     collapse: 'Réduire',
     otherProviders: 'Autres fournisseurs',
@@ -1983,14 +1983,14 @@ export const fr: Translations = {
       xai: { short: 'Modèles Grok', description: 'Accès direct aux modèles xAI Grok.' },
       local: {
         short: 'auto-hébergé',
-        description: 'Pointez Hermes vers un endpoint local ou auto-hébergé compatible OpenAI (vLLM, llama.cpp, Ollama, etc.).'
+        description: 'Pointez Hermes vers un point d\'accès local ou auto-hébergé compatible OpenAI (vLLM, llama.cpp, Ollama, etc.).'
       }
     },
     backToSignIn: 'Retour à la connexion',
     getKey: 'Obtenir une clé',
     replaceCurrent: 'Remplacer la valeur actuelle',
     pasteApiKey: 'Coller la clé API',
-    localApiKeyPlaceholder: 'Clé API (optionnelle — uniquement si votre endpoint en nécessite une)',
+    localApiKeyPlaceholder: 'Clé API (optionnelle — uniquement si votre point d\'accès en nécessite une)',
     couldNotSave: 'Impossible d\'enregistrer le secret.',
     connecting: 'Connexion',
     update: 'Mettre à jour',
@@ -2543,6 +2543,7 @@ export const fr: Translations = {
     confirmBody: consequence => `Cela supprimera ${consequence}. Cette action est irréversible.`,
     uninstalling: 'Désinstallation…',
     yesUninstall: 'Oui, désinstaller',
+    couldNotStart: 'La désinstallation n\'a pas pu démarrer.',
     cancel: 'Annuler',
     uninstallHermes: 'Désinstaller Hermes',
     uninstallDescription:

@@ -1917,6 +1917,7 @@ export interface Translations {
     confirmBody: (consequence: string) => string
     uninstalling: string
     yesUninstall: string
+    couldNotStart: string
     cancel: string
     uninstallHermes: string
     uninstallDescription: string

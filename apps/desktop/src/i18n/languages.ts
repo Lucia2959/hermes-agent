@@ -48,6 +48,9 @@ const LOCALE_ALIASES: Record<string, Locale> = {
   'en-us': 'en',
   en_us: 'en',
   fr: 'fr',
+  french: 'fr',
+  francais: 'fr',
+  français: 'fr',
   'fr-fr': 'fr',
   fr_fr: 'fr',
   'fr-ca': 'fr',
@@ -80,6 +83,8 @@ const LOCALE_ALIASES: Record<string, Locale> = {
   ja_jp: 'ja'
 }
 
+const FRENCH_REGION_LOCALE_RE = /^fr[-_][a-z]{2}$/
+
 export function isLocale(value: unknown): value is Locale {
   return typeof value === 'string' && LOCALE_OPTIONS.some(locale => locale.id === value)
 }
@@ -89,11 +94,23 @@ export function normalizeLocale(value: unknown): Locale {
     return DEFAULT_LOCALE
   }
 
-  return LOCALE_ALIASES[value.trim().toLowerCase()] ?? DEFAULT_LOCALE
+  const normalized = value.trim().toLowerCase()
+
+  if (FRENCH_REGION_LOCALE_RE.test(normalized)) {
+    return 'fr'
+  }
+
+  return LOCALE_ALIASES[normalized] ?? DEFAULT_LOCALE
 }
 
 export function isSupportedLocaleValue(value: unknown): boolean {
-  return typeof value === 'string' && LOCALE_ALIASES[value.trim().toLowerCase()] != null
+  if (typeof value !== 'string') {
+    return false
+  }
+
+  const normalized = value.trim().toLowerCase()
+
+  return FRENCH_REGION_LOCALE_RE.test(normalized) || LOCALE_ALIASES[normalized] != null
 }
 
 export function localeConfigValue(locale: Locale): string {

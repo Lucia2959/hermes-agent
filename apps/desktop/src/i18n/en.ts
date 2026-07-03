@@ -2309,6 +2309,7 @@ export const en: Translations = {
     confirmBody: consequence => `This will remove ${consequence}. This action is irreversible.`,
     uninstalling: 'Uninstalling…',
     yesUninstall: 'Yes, uninstall',
+    couldNotStart: 'Uninstall could not start.',
     cancel: 'Cancel',
     uninstallHermes: 'Uninstall Hermes',
     uninstallDescription:
