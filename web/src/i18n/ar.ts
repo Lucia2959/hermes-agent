@@ -145,6 +145,9 @@ export const ar: Translations = {
     platformError: "خطأ",
     recentSessions: "الجلسات الأخيرة",
     restartGateway: "إعادة تشغيل البوابة",
+    restartGatewayConfirmMessage:
+      "يعيد هذا تشغيل عملية بوابة هرمس. ستُعاد بعده وصلة القنوات المتصلة والجلسات النشطة.",
+    restartGatewayConfirmTitle: "إعادة تشغيل البوابة؟",
     restartingGateway: "جارٍ إعادة تشغيل البوابة...",
     running: "تعمل",
     runningRemote: "تعمل عن بُعد",
@@ -153,6 +156,10 @@ export const ar: Translations = {
     startedInBackground: "بدأت في الخلفية؛ راجع السجلات لمتابعة التقدم",
     stopped: "متوقفة",
     updateHermes: "تحديث هرمس",
+    updateHermesConfirmMessage:
+      "يشغّل هذا أمر hermes update ويعيد تشغيل البوابة عند انتهائه. تحتفظ الجلسات النشطة بذاكرة مطالباتها المؤقّتة حتى ذلك الحين.",
+    updateHermesConfirmNow: "حدّث الآن",
+    updateHermesConfirmTitle: "تحديث هرمس؟",
     updatingHermes: "جارٍ تحديث هرمس...",
     waitingForOutput: "في انتظار المخرجات...",
   },
@@ -551,6 +558,7 @@ export const ar: Translations = {
     operations: "العمليات",
     doctor: "التشخيص",
     runDoctor: "تشغيل التشخيص",
+    openConsole: "فتح وحدة التحكّم",
     securityAudit: "التدقيق الأمني",
     backup: "النسخ الاحتياطي",
     createBackup: "إنشاء نسخة احتياطية",
