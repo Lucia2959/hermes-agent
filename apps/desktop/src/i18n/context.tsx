@@ -134,7 +134,9 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
       .getConfig()
       .then(config => {
         if (!cancelled) {
-          setLocaleState(normalizeLocale(getConfigDisplayLanguage(config)))
+          const resolvedLocale = normalizeLocale(getConfigDisplayLanguage(config))
+          setLocaleState(resolvedLocale)
+          storeLocale(resolvedLocale)
         }
       })
       .catch(error => {
