@@ -5666,12 +5666,15 @@ async function startHermes() {
       }
     })
 
-    await advanceBootProgress('backend.port', 'Waiting for Hermes backend to launch', 86)
-    // Discover the ephemeral port the child bound to
-    const port = await Promise.race([
+    // Pre-attach port watcher before the await to avoid macOS race condition
+    // (HERMES_BACKEND_READY can fire before the listener is registered)
+    const portPromise = Promise.race([
       waitForDashboardPortAnnouncement(hermesProcess, { readyFile }),
       backendStartFailed
     ])
+
+    await advanceBootProgress('backend.port', 'Waiting for Hermes backend to launch', 86)
+    const port = await portPromise
     if (readyFile) {
       fs.unlink(readyFile, () => {})
     }
