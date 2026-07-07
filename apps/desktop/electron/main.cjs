@@ -5418,8 +5418,11 @@ async function spawnPoolBackend(profile, entry) {
     }
   })
 
+  // Start listening for the port announcement immediately after spawning
+  const portPromise = Promise.race([waitForDashboardPortAnnouncement(child, { readyFile }), startFailed])
+
   // Discover the ephemeral port the child bound to
-  const port = await Promise.race([waitForDashboardPortAnnouncement(child, { readyFile }), startFailed])
+  const port = await portPromise
   if (readyFile) {
     fs.unlink(readyFile, () => {})
   }
@@ -5668,12 +5671,16 @@ async function startHermes() {
       }
     })
 
-    await advanceBootProgress('backend.port', 'Waiting for Hermes backend to launch', 86)
-    // Discover the ephemeral port the child bound to
-    const port = await Promise.race([
+    // Start listening for the port announcement IMMEDIATELY after spawning,
+    // before any await, to avoid missing HERMES_BACKEND_READY on macOS.
+    const portPromise = Promise.race([
       waitForDashboardPortAnnouncement(hermesProcess, { readyFile }),
       backendStartFailed
     ])
+
+    await advanceBootProgress('backend.port', 'Waiting for Hermes backend to launch', 86)
+    // Discover the ephemeral port the child bound to
+    const port = await portPromise
     if (readyFile) {
       fs.unlink(readyFile, () => {})
     }
