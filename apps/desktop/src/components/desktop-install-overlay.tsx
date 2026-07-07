@@ -8,7 +8,6 @@ import { Input } from '@/components/ui/input'
 import { Loader } from '@/components/ui/loader'
 import { LogView } from '@/components/ui/log-view'
 import type {
-  DesktopAuthProvider,
   DesktopBootstrapEvent,
   DesktopBootstrapStageDescriptor,
   DesktopBootstrapStageResult,
@@ -17,6 +16,7 @@ import type {
   DesktopConnectionProbeResult
 } from '@/global'
 import { useI18n } from '@/i18n'
+import { deriveRemoteAuthProviderShape } from '@/lib/desktop-remote-auth'
 import { AlertCircle, Check, ChevronDown, ChevronRight, Globe, iconSize, Loader2, LogIn, Monitor } from '@/lib/icons'
 import { capitalize } from '@/lib/text'
 import { cn } from '@/lib/utils'
@@ -164,20 +164,6 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err || 'Unknown error')
 }
 
-function authProviderLabel(probe: DesktopConnectionProbeResult | null, fallback: string): string {
-  const providers: DesktopAuthProvider[] = probe?.providers ?? []
-
-  if (providers.length === 1) {
-    return providers[0].displayName || providers[0].name
-  }
-
-  if (providers.length > 1) {
-    return providers.map(provider => provider.displayName || provider.name).join(' / ')
-  }
-
-  return fallback
-}
-
 function FirstRunRemoteForm({ onBack }: { onBack: () => void }) {
   const { t } = useI18n()
   const copy = t.install
@@ -249,7 +235,8 @@ function FirstRunRemoteForm({ onBack }: { onBack: () => void }) {
 
   const authMode: AuthMode = probeStatus === 'done' && probe?.authMode === 'oauth' ? 'oauth' : 'token'
   const authResolved = probeStatus === 'done' && probe?.authMode !== 'unknown'
-  const providerLabel = authProviderLabel(probe, copy.identityProvider)
+  const authProviderShape = deriveRemoteAuthProviderShape(probe?.providers, copy.identityProvider)
+  const { isPassword: isPasswordProvider, providerLabel } = authProviderShape
   const canRetryProbe = Boolean(trimmedUrl && probeStatus === 'error')
   const canTest = Boolean(
     trimmedUrl && (canRetryProbe || (authResolved && (authMode === 'oauth' ? oauthConnected : remoteToken.trim())))
@@ -385,7 +372,7 @@ function FirstRunRemoteForm({ onBack }: { onBack: () => void }) {
                 ) : (
                   <Button disabled={signingIn || applying} onClick={() => void signIn()} size="sm">
                     {signingIn ? <Loader2 className="size-4 animate-spin" /> : <LogIn className="size-4" />}
-                    {copy.signInWith(providerLabel)}
+                    {isPasswordProvider ? copy.signIn : copy.signInWith(providerLabel)}
                   </Button>
                 )}
               </div>

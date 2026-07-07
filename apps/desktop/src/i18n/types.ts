@@ -1535,6 +1535,7 @@ export interface Translations {
     authNeedsOauth: (provider: string) => string
     authSignedIn: string
     connected: string
+    signIn: string
     signInWith: (provider: string) => string
     enterUrlFirst: string
     signInIncomplete: string

@@ -1875,6 +1875,7 @@ export const en: Translations = {
     authNeedsOauth: provider => `Sign in with ${provider} before testing this gateway.`,
     authSignedIn: 'Browser sign-in completed.',
     connected: 'Connected',
+    signIn: 'Sign in',
     signInWith: provider => `Sign in with ${provider}`,
     enterUrlFirst: 'Enter a gateway URL first.',
     signInIncomplete: 'The sign-in window closed before authentication completed.',

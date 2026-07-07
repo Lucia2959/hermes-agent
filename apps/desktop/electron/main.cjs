@@ -41,6 +41,7 @@ const { probeGatewayWebSocket } = require('./gateway-ws-probe.cjs')
 const { adoptServedDashboardToken } = require('./dashboard-token.cjs')
 const { waitForDashboardPortAnnouncement } = require('./backend-ready.cjs')
 const { dashboardFallbackArgs, sourceDeclaresServe } = require('./backend-command.cjs')
+const { createFirstRunSetupGate } = require('./first-run-setup-gate.cjs')
 const { serializeJsonBody, setJsonRequestHeaders } = require('./oauth-net-request.cjs')
 const { fetchMarketplaceThemes, searchMarketplaceThemes } = require('./vscode-marketplace.cjs')
 const { buildDesktopBackendEnv, normalizeHermesHomeRoot } = require('./backend-env.cjs')
@@ -1128,8 +1129,7 @@ let bootstrapState = {
   unsupportedPlatform: null
 }
 
-let firstRunLocalBootstrapConfirmed = false
-let firstRunSetupWaiter = null
+let firstRunSetupGate = null
 
 function broadcastBootstrapEvent(ev) {
   if (ev.type === 'manifest') {
@@ -1217,8 +1217,38 @@ function promptFirstRunSetupChoice(backend) {
   })
 }
 
+function hideFirstRunSetupChoice() {
+  if (bootstrapState.setupChoice) {
+    broadcastBootstrapEvent({ type: 'setup-choice', active: false })
+  }
+}
+
+function getFirstRunSetupGate() {
+  if (!firstRunSetupGate) {
+    firstRunSetupGate = createFirstRunSetupGate({
+      hideChoice: hideFirstRunSetupChoice,
+      log: rememberLog,
+      onStuck: (_backend, stuckAfterMs) => {
+        updateBootProgress(
+          {
+            error: null,
+            message: `Still waiting for first-run setup choice after ${Math.round(stuckAfterMs / 1000)} seconds`,
+            phase: 'bootstrap.choice',
+            progress: 12,
+            running: true
+          },
+          { allowDecrease: true }
+        )
+      },
+      promptChoice: promptFirstRunSetupChoice
+    })
+  }
+
+  return firstRunSetupGate
+}
+
 async function waitForFirstRunSetupChoice(backend) {
-  if (!backend || backend.kind !== 'bootstrap-needed' || firstRunLocalBootstrapConfirmed) {
+  if (!backend || backend.kind !== 'bootstrap-needed' || getFirstRunSetupGate().isLocalBootstrapConfirmed()) {
     return
   }
 
@@ -1233,35 +1263,15 @@ async function waitForFirstRunSetupChoice(backend) {
     { allowDecrease: true }
   )
 
-  if (firstRunSetupWaiter) {
-    return firstRunSetupWaiter.promise
-  }
-
-  promptFirstRunSetupChoice(backend)
-
-  let resolveWaiter
-  const promise = new Promise(resolve => {
-    resolveWaiter = resolve
-  })
-  firstRunSetupWaiter = { promise, resolve: resolveWaiter }
-  await promise
+  await getFirstRunSetupGate().wait(backend)
 }
 
 function continueFirstRunLocalBootstrap() {
-  firstRunLocalBootstrapConfirmed = true
-  broadcastBootstrapEvent({ type: 'setup-choice', active: false })
-  if (firstRunSetupWaiter) {
-    const waiter = firstRunSetupWaiter
-    firstRunSetupWaiter = null
-    waiter.resolve()
-  }
+  getFirstRunSetupGate().continueLocal()
 }
 
-function abandonFirstRunSetupChoice() {
-  firstRunSetupWaiter = null
-  if (bootstrapState.setupChoice) {
-    broadcastBootstrapEvent({ type: 'setup-choice', active: false })
-  }
+function abandonFirstRunSetupChoiceForRemoteApply() {
+  getFirstRunSetupGate().abandonForRemoteApply()
 }
 
 function updateBootProgress(update, options = {}) {
@@ -6378,8 +6388,7 @@ ipcMain.handle('hermes:bootstrap:reset', async () => {
   await teardownPrimaryBackendAndWait()
   bootstrapFailure = null
   backendStartFailure = null
-  firstRunSetupWaiter = null
-  firstRunLocalBootstrapConfirmed = false
+  getFirstRunSetupGate().resetForRetry()
   resetBootstrapSnapshot()
   return { ok: true }
 })
@@ -6398,8 +6407,7 @@ ipcMain.handle('hermes:bootstrap:repair', async () => {
   }
   bootstrapFailure = null
   backendStartFailure = null
-  firstRunSetupWaiter = null
-  firstRunLocalBootstrapConfirmed = false
+  getFirstRunSetupGate().resetForRepair()
   resetHermesConnection()
   return { ok: true }
 })
@@ -6466,7 +6474,9 @@ ipcMain.handle('hermes:connection-config:apply', async (_event, payload) => {
   } else {
     // Global connection, or the primary profile's connection: re-home the
     // window backend by tearing it down and reloading the renderer.
-    abandonFirstRunSetupChoice()
+    if (config.mode === 'remote') {
+      abandonFirstRunSetupChoiceForRemoteApply()
+    }
     await teardownPrimaryBackendAndWait()
     mainWindow?.reload()
   }

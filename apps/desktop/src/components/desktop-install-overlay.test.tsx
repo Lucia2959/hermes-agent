@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { DesktopBootstrapState } from '@/global'
@@ -46,6 +46,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   Reflect.deleteProperty(window, 'hermesDesktop')
 })
 
@@ -94,6 +95,158 @@ describe('DesktopInstallOverlay first-run setup', () => {
     expect(await screen.findByText('Gateway URL')).toBeTruthy()
     expect(screen.getByText('Test connection')).toBeTruthy()
     expect(screen.getByText('Apply and reload')).toBeTruthy()
+  })
+
+  it('returns from the remote connection form to the first-run choice', async () => {
+    installDesktopMock(
+      bootstrapState({
+        setupChoice: { platform: 'linux', activeRoot: '/home/me/.hermes/hermes-agent' }
+      })
+    )
+
+    render(<DesktopInstallOverlay />)
+
+    fireEvent.click(await screen.findByText('Connect to existing Hermes'))
+    expect(await screen.findByText('Gateway URL')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('Back'))
+
+    expect(await screen.findByText('Set up Hermes Desktop')).toBeTruthy()
+    expect(screen.getByText('Install Hermes locally')).toBeTruthy()
+  })
+
+  it('requires a successful token connection test before applying remote config', async () => {
+    const desktop = installDesktopMock(
+      bootstrapState({
+        setupChoice: { platform: 'linux', activeRoot: '/home/me/.hermes/hermes-agent' }
+      })
+    )
+    desktop.probeConnectionConfig.mockResolvedValue({
+      authMode: 'token',
+      baseUrl: 'https://gateway.example.com/hermes',
+      error: null,
+      providers: [],
+      reachable: true,
+      version: '0.17.0'
+    })
+    desktop.testConnectionConfig.mockResolvedValue({
+      baseUrl: 'https://gateway.example.com/hermes',
+      ok: true,
+      version: '0.17.0'
+    })
+    desktop.applyConnectionConfig.mockResolvedValue({ mode: 'remote' })
+
+    render(<DesktopInstallOverlay />)
+
+    fireEvent.click(await screen.findByText('Connect to existing Hermes'))
+    fireEvent.change(await screen.findByPlaceholderText('https://gateway.example.com/hermes'), {
+      target: { value: 'https://gateway.example.com/hermes' }
+    })
+
+    const apply = screen.getByText('Apply and reload').closest('button') as HTMLButtonElement
+    expect(apply.disabled).toBe(true)
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 550))
+    })
+
+    fireEvent.change(await screen.findByPlaceholderText('Paste session token'), {
+      target: { value: 'session-secret' }
+    })
+    fireEvent.click(screen.getByText('Test connection'))
+
+    await waitFor(() => {
+      expect(desktop.testConnectionConfig).toHaveBeenCalledWith({
+        mode: 'remote',
+        remoteAuthMode: 'token',
+        remoteToken: 'session-secret',
+        remoteUrl: 'https://gateway.example.com/hermes'
+      })
+    })
+
+    await screen.findByText('Connected to https://gateway.example.com/hermes (0.17.0).')
+    expect(apply.disabled).toBe(false)
+
+    fireEvent.click(screen.getByText('Apply and reload'))
+
+    await waitFor(() => {
+      expect(desktop.applyConnectionConfig).toHaveBeenCalledWith({
+        mode: 'remote',
+        remoteAuthMode: 'token',
+        remoteToken: 'session-secret',
+        remoteUrl: 'https://gateway.example.com/hermes'
+      })
+    })
+  })
+
+  it('signs in, tests, and applies a password-style remote gateway', async () => {
+    const desktop = installDesktopMock(
+      bootstrapState({
+        setupChoice: { platform: 'linux', activeRoot: '/home/me/.hermes/hermes-agent' }
+      })
+    )
+    desktop.probeConnectionConfig.mockResolvedValue({
+      authMode: 'oauth',
+      baseUrl: 'https://gateway.example.com/hermes',
+      error: null,
+      providers: [{ displayName: 'Username & Password', name: 'password', supportsPassword: true }],
+      reachable: true,
+      version: '0.17.0'
+    })
+    desktop.oauthLoginConnectionConfig.mockResolvedValue({
+      baseUrl: 'https://gateway.example.com/hermes',
+      connected: true,
+      ok: true
+    })
+    desktop.testConnectionConfig.mockResolvedValue({
+      baseUrl: 'https://gateway.example.com/hermes',
+      ok: true,
+      version: null
+    })
+    desktop.applyConnectionConfig.mockResolvedValue({ mode: 'remote' })
+
+    render(<DesktopInstallOverlay />)
+
+    fireEvent.click(await screen.findByText('Connect to existing Hermes'))
+    fireEvent.change(await screen.findByPlaceholderText('https://gateway.example.com/hermes'), {
+      target: { value: 'https://gateway.example.com/hermes' }
+    })
+
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 550))
+    })
+
+    expect(screen.queryByText('Sign in with Username & Password')).toBeNull()
+    fireEvent.click(await screen.findByText('Sign in'))
+
+    await waitFor(() => {
+      expect(desktop.oauthLoginConnectionConfig).toHaveBeenCalledWith('https://gateway.example.com/hermes')
+    })
+
+    fireEvent.click(screen.getByText('Test connection'))
+
+    await waitFor(() => {
+      expect(desktop.testConnectionConfig).toHaveBeenCalledWith({
+        mode: 'remote',
+        remoteAuthMode: 'oauth',
+        remoteToken: undefined,
+        remoteUrl: 'https://gateway.example.com/hermes'
+      })
+    })
+
+    await screen.findByText('Connected to https://gateway.example.com/hermes.')
+    const apply = screen.getByText('Apply and reload').closest('button') as HTMLButtonElement
+    expect(apply.disabled).toBe(false)
+    fireEvent.click(apply)
+
+    await waitFor(() => {
+      expect(desktop.applyConnectionConfig).toHaveBeenCalledWith({
+        mode: 'remote',
+        remoteAuthMode: 'oauth',
+        remoteToken: undefined,
+        remoteUrl: 'https://gateway.example.com/hermes'
+      })
+    })
   })
 
   it('offers remote connection from the unsupported packaged install screen', async () => {
