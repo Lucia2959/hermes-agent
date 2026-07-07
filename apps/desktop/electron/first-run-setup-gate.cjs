@@ -73,6 +73,9 @@ function createFirstRunSetupGate({
   }
 
   const resetForRetry = () => {
+    // Reset paths are followed by a renderer reload / fresh startHermes() call.
+    // Drop any old waiter instead of resolving it, so the abandoned boot flow
+    // cannot fall through into local bootstrap after the new attempt starts.
     clearStuckTimer()
     waiter = null
   }
