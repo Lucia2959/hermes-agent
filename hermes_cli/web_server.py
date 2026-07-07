@@ -10473,7 +10473,14 @@ async def trigger_cron_job(request: Request, job_id: str, profile: Optional[str]
 
 
 @app.delete("/api/cron/jobs/{job_id}")
-async def delete_cron_job(job_id: str, profile: Optional[str] = None):
+async def delete_cron_job(request: Request, job_id: str, profile: Optional[str] = None):
+    # Mini App token route (required=False), admin-tier only -- same gate as
+    # pause/resume/trigger above. This endpoint predates the Mini App and had
+    # no per-handler check at all (implicitly desktop-only, gated purely by
+    # the cookie/session auth wrapper around every /api/* route); adding the
+    # explicit check here is a no-op for the desktop operator (scope is None)
+    # and is what makes it safe to register as a Mini App token route below.
+    _require_dashboard_admin(request)
     selected = profile or _find_cron_job_profile(job_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
