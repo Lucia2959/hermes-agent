@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -60,6 +61,28 @@ _DISCORD_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
     "non_conversational",
     "non_conversational_history",
 })
+
+
+def _resolve_ffmpeg_executable() -> str:
+    """Return the ffmpeg executable path for Discord voice conversion/playback."""
+    explicit = os.getenv("FFMPEG_PATH")
+    if explicit and explicit.strip():
+        return os.path.expandvars(os.path.expanduser(explicit.strip()))
+
+    discovered = shutil.which("ffmpeg")
+    if discovered:
+        return discovered
+
+    local_appdata = os.getenv("LOCALAPPDATA")
+    if local_appdata:
+        packages_dir = _Path(local_appdata) / "Microsoft" / "WinGet" / "Packages"
+        candidates = sorted(packages_dir.glob("Gyan.FFmpeg_*/*/bin/ffmpeg.exe"))
+        if candidates:
+            return str(candidates[-1])
+
+    return "ffmpeg"
+
+
 # Upgrade-bridge fallback only. The primary mechanism is the persisted
 # non-conversational message-ID set populated from explicitly marked sends
 # (metadata["non_conversational"]). These regexes exist solely to recognize
@@ -694,7 +717,7 @@ class VoiceReceiver:
 
             subprocess.run(
                 [
-                    "ffmpeg", "-y", "-loglevel", "error",
+                    _resolve_ffmpeg_executable(), "-y", "-loglevel", "error",
                     "-f", "s16le",
                     "-ar", str(src_rate),
                     "-ac", str(src_channels),
@@ -2985,7 +3008,10 @@ class DiscordAdapter(BasePlatformAdapter):
                     logger.error("Voice playback error: %s", error)
                 loop.call_soon_threadsafe(done.set)
 
-            source = discord.FFmpegPCMAudio(audio_path)
+            source = discord.FFmpegPCMAudio(
+                audio_path,
+                executable=_resolve_ffmpeg_executable(),
+            )
             source = discord.PCMVolumeTransformer(source, volume=1.0)
             vc.play(source, after=_after)
             try:
