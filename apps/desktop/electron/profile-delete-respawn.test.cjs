@@ -49,8 +49,8 @@ test('hermes:api handler routes profile-delete requests to the primary backend',
   // torn-down profile, routing to the primary (null) instead.
   assert.match(
     source,
-    /const routeProfile = tornDownProfile \? null : profile/,
-    'handler should route to primary backend when a profile was just torn down'
+    /const routeProfile = tornDownProfile\s+\?\s+null\s+:\s+routeProfileForApiRequest\(profile,/,
+    'handler should route to primary backend when a profile was just torn down, else use REST profile routing'
   )
 
   // ensureBackend must be called with the conditional route profile.
@@ -58,5 +58,25 @@ test('hermes:api handler routes profile-delete requests to the primary backend',
     source,
     /const connection = await ensureBackend\(routeProfile\)/,
     'handler should pass routeProfile (not raw profile) to ensureBackend'
+  )
+})
+
+test('hermes:api handler does not spawn local profile backends for REST requests', () => {
+  const source = readElectronFile('main.cjs')
+
+  assert.match(
+    source,
+    /routeProfileForApiRequest\(profile,/,
+    'handler should use the REST-specific profile routing helper'
+  )
+  assert.match(
+    source,
+    /const connection = await ensureBackend\(routeProfile\)/,
+    'handler should resolve the computed route profile, not request.profile directly'
+  )
+  assert.match(
+    source,
+    /localPrimary: !routeProfile && !tornDownProfile/,
+    'local profile REST should stay on the primary backend and carry ?profile= instead'
   )
 })
