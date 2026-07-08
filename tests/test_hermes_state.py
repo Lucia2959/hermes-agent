@@ -115,6 +115,15 @@ class TestSessionLifecycle:
         enriched = db.get_session("s1")
         assert enriched["model"] == "claude-opus-4-6"
         assert enriched["system_prompt"] == "SYS"
+        raw = db._conn.execute(
+            "SELECT system_prompt, system_prompt_hash FROM sessions WHERE id = 's1'"
+        ).fetchone()
+        assert raw["system_prompt"] is None
+        prompt_row = db._conn.execute(
+            "SELECT prompt FROM system_prompts WHERE hash = ?",
+            (raw["system_prompt_hash"],),
+        ).fetchone()
+        assert prompt_row["prompt"] == "SYS"
         # Gateway-owned fields preserved (NOT clobbered by source="cli").
         assert enriched["source"] == "telegram"
         assert enriched["user_id"] == "u1"
@@ -234,6 +243,52 @@ class TestSessionLifecycle:
 
         session = db.get_session("s1")
         assert session["system_prompt"] == "You are a helpful assistant."
+        raw = db._conn.execute(
+            "SELECT system_prompt, system_prompt_hash FROM sessions WHERE id = 's1'"
+        ).fetchone()
+        assert raw["system_prompt"] is None
+        assert raw["system_prompt_hash"]
+
+    def test_system_prompt_snapshots_are_content_addressed(self, db):
+        prompt = "You are Hermes.\n" + ("Follow the profile policy.\n" * 5)
+        db.create_session(session_id="s1", source="cli", system_prompt=prompt)
+        db.create_session(session_id="s2", source="telegram")
+        db.update_system_prompt("s2", prompt)
+
+        assert db.get_session("s1")["system_prompt"] == prompt
+        assert db.get_session("s2")["system_prompt"] == prompt
+
+        prompt_rows = db._conn.execute(
+            "SELECT hash, prompt FROM system_prompts"
+        ).fetchall()
+        assert len(prompt_rows) == 1
+        assert prompt_rows[0]["prompt"] == prompt
+
+        session_rows = db._conn.execute(
+            "SELECT system_prompt, system_prompt_hash FROM sessions ORDER BY id"
+        ).fetchall()
+        assert [row["system_prompt"] for row in session_rows] == [None, None]
+        assert {row["system_prompt_hash"] for row in session_rows} == {
+            prompt_rows[0]["hash"]
+        }
+
+    def test_system_prompt_hydrates_session_listing_and_gateway_readers(self, db):
+        prompt = "Shared prompt body"
+        db.create_session(
+            session_id="gw",
+            source="telegram",
+            session_key="agent:main:telegram:dm:c1",
+            chat_id="c1",
+            chat_type="dm",
+            system_prompt=prompt,
+        )
+        db.request_handoff("gw", "telegram")
+
+        assert db.list_sessions_rich()[0]["system_prompt"] == prompt
+        assert db.search_sessions()[0]["system_prompt"] == prompt
+        assert db.export_session("gw")["system_prompt"] == prompt
+        assert db.list_gateway_sessions()[0]["system_prompt"] == prompt
+        assert db.list_pending_handoffs()[0]["system_prompt"] == prompt
 
     def test_update_token_counts(self, db):
         db.create_session(session_id="s1", source="cli")
@@ -341,6 +396,11 @@ class TestSessionLifecycle:
         assert sess["billing_mode"] == "local"
         assert sess["system_prompt"] is None, \
             "system_prompt must be nulled so the next turn rebuilds Model:/Provider:"
+        raw = db._conn.execute(
+            "SELECT system_prompt, system_prompt_hash FROM sessions WHERE id = 's1'"
+        ).fetchone()
+        assert raw["system_prompt"] is None
+        assert raw["system_prompt_hash"] is None
 
         # billing_mode defaults to COALESCE — omitting it preserves the value.
         db.update_session_billing_route(
@@ -2784,6 +2844,45 @@ class TestSchemaInit:
         cursor = db._conn.execute("SELECT version FROM schema_version")
         version = cursor.fetchone()[0]
         assert version == SCHEMA_VERSION
+
+    def test_legacy_system_prompts_are_deduped_on_migration(self, tmp_path):
+        db_path = tmp_path / "legacy_prompts.db"
+        legacy_prompt = "Legacy system prompt\n" + ("same policy\n" * 20)
+
+        db = SessionDB(db_path=db_path)
+        db.create_session("s1", "cli")
+        db.create_session("s2", "telegram")
+        db._conn.execute(
+            "UPDATE sessions SET system_prompt = ?, system_prompt_hash = NULL",
+            (legacy_prompt,),
+        )
+        db._conn.execute("UPDATE schema_version SET version = 19")
+        db._conn.commit()
+        db.close()
+
+        migrated = SessionDB(db_path=db_path)
+        try:
+            assert migrated.get_session("s1")["system_prompt"] == legacy_prompt
+            assert migrated.get_session("s2")["system_prompt"] == legacy_prompt
+
+            prompt_rows = migrated._conn.execute(
+                "SELECT hash, prompt FROM system_prompts"
+            ).fetchall()
+            assert len(prompt_rows) == 1
+            assert prompt_rows[0]["prompt"] == legacy_prompt
+
+            session_rows = migrated._conn.execute(
+                "SELECT system_prompt, system_prompt_hash FROM sessions ORDER BY id"
+            ).fetchall()
+            assert [row["system_prompt"] for row in session_rows] == [None, None]
+            assert {row["system_prompt_hash"] for row in session_rows} == {
+                prompt_rows[0]["hash"]
+            }
+            assert migrated._conn.execute(
+                "SELECT version FROM schema_version LIMIT 1"
+            ).fetchone()[0] == SCHEMA_VERSION
+        finally:
+            migrated.close()
 
     def test_title_column_exists(self, db):
         """Verify the title column was created in the sessions table."""
