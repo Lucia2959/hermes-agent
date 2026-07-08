@@ -5417,7 +5417,13 @@ async function spawnPoolBackend(profile, entry) {
   })
 
   // Discover the ephemeral port the child bound to
-  const port = await Promise.race([waitForDashboardPortAnnouncement(child, { readyFile }), startFailed])
+  // The child can print HERMES_BACKEND_READY before this watcher attaches;
+  // recover from the recent log buffer so a logged announcement does not
+  // still time out waiting for itself (#60323).
+  const port = await Promise.race([
+    waitForDashboardPortAnnouncement(child, { readyFile, initialOutput: recentHermesLog() }),
+    startFailed
+  ])
   if (readyFile) {
     fs.unlink(readyFile, () => {})
   }
@@ -5668,8 +5674,11 @@ async function startHermes() {
 
     await advanceBootProgress('backend.port', 'Waiting for Hermes backend to launch', 86)
     // Discover the ephemeral port the child bound to
+    // The child can print HERMES_BACKEND_READY before this watcher attaches;
+    // recover from the recent log buffer so a logged announcement does not
+    // still time out waiting for itself (#60323).
     const port = await Promise.race([
-      waitForDashboardPortAnnouncement(hermesProcess, { readyFile }),
+      waitForDashboardPortAnnouncement(hermesProcess, { readyFile, initialOutput: recentHermesLog() }),
       backendStartFailed
     ])
     if (readyFile) {

@@ -3,7 +3,12 @@ const fs = require('node:fs')
 // `hermes serve` announces HERMES_BACKEND_READY; the legacy `hermes dashboard`
 // backend announces HERMES_DASHBOARD_READY. Accept either so the desktop spawn
 // works against both the headless backend and old/dashboard runtimes.
-const _READY_RE = /^HERMES_(?:BACKEND|DASHBOARD)_READY port=(\d+)/m
+const _READY_RE = /(?:^|\n)(?:\[hermes\]\s*)?HERMES_(?:BACKEND|DASHBOARD)_READY port=(\d+)/m
+
+function parseReadyPort(text) {
+  const m = String(text || '').match(_READY_RE)
+  return m ? parseInt(m[1], 10) : null
+}
 
 // The announcement clock starts the instant the backend process is spawned —
 // before uvicorn binds its socket. On a cold install the child must first
@@ -49,9 +54,9 @@ function resolvePortAnnounceTimeoutMs(env = process.env) {
  * on every terminal path — resolve, reject, or timeout — so repeated
  * backend spawns don't leak listener slots on the child.
  */
-function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs()) {
+function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs(), initialOutput = '') {
   return new Promise((resolve, reject) => {
-    let buf = ''
+    let buf = String(initialOutput || '')
     let done = false
 
     function cleanup() {
@@ -65,16 +70,14 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs())
 
     function onData(chunk) {
       buf += chunk.toString()
-      let nl
-      while ((nl = buf.indexOf('\n')) !== -1) {
-        const line = buf.slice(0, nl)
-        buf = buf.slice(nl + 1)
-        const m = line.match(_READY_RE)
-        if (m) {
-          cleanup()
-          resolve(parseInt(m[1], 10))
-          return
-        }
+      const port = parseReadyPort(buf)
+      if (port) {
+        cleanup()
+        resolve(port)
+        return
+      }
+      if (buf.length > 4096) {
+        buf = buf.slice(-4096)
       }
     }
 
@@ -96,6 +99,7 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs())
     child.stdout.on('data', onData)
     child.on('exit', onExit)
     child.on('error', onError)
+    onData('')
   })
 }
 
@@ -160,10 +164,11 @@ function waitForDashboardPortAnnouncement(child, options = {}) {
   if (options.readyFile) {
     return waitForDashboardReadyFile(options.readyFile, child, timeoutMs)
   }
-  return waitForDashboardPort(child, timeoutMs)
+  return waitForDashboardPort(child, timeoutMs, options.initialOutput)
 }
 
 module.exports = {
+  parseReadyPort,
   waitForDashboardPort,
   waitForDashboardPortAnnouncement,
   waitForDashboardReadyFile,
