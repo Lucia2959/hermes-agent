@@ -673,6 +673,31 @@ def compress_context(
         finally:
             _release_lock()
 
+    # Fold the summarizer LLM call's token usage into session accounting so
+    # `hermes insights` counts auxiliary compression spend. This must happen
+    # BEFORE any session rotation below so the tokens attribute to the session
+    # that was actually compressed (#58592). Best-effort: never block
+    # compression on an accounting write.
+    try:
+        _consume = getattr(agent.context_compressor, "consume_summary_usage", None)
+        _summary_usage = _consume() if callable(_consume) else None
+        if _summary_usage and agent._session_db and agent.session_id:
+            if not agent._session_db_created:
+                agent._ensure_db_session()
+            agent._session_db.update_token_counts(
+                agent.session_id,
+                input_tokens=int(_summary_usage.get("prompt_tokens", 0) or 0),
+                output_tokens=int(_summary_usage.get("completion_tokens", 0) or 0),
+                model=getattr(agent.context_compressor, "summary_model", None)
+                or agent.model,
+                api_call_count=1,
+            )
+    except Exception as _acct_err:
+        logger.debug(
+            "compression summary usage accounting failed (session=%s): %s",
+            getattr(agent, "session_id", None), _acct_err,
+        )
+
     try:
         summary_error = getattr(agent.context_compressor, "_last_summary_error", None)
         if summary_error:
