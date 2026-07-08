@@ -5,6 +5,7 @@ import os
 import json
 import shutil
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
@@ -266,6 +267,32 @@ class TestWebServerEndpoints:
         assert "hermes_home" in data
         assert "active_sessions" in data
         assert data["can_update_hermes"] is True
+
+    def test_get_status_counts_sessions_with_read_only_db(self, monkeypatch):
+        """Health/status polling must not open state.db as a writer."""
+        captured = []
+
+        class _FakeDB:
+            def __init__(self, *args, **kwargs):
+                captured.append(kwargs)
+
+            def list_sessions_rich(self, limit, **kwargs):
+                return [
+                    {"ended_at": None, "last_active": time.time()},
+                    {"ended_at": time.time(), "last_active": time.time()},
+                ]
+
+            def close(self):
+                captured.append({"closed": True})
+
+        monkeypatch.setattr("hermes_state.SessionDB", _FakeDB)
+
+        resp = self.client.get("/api/status")
+
+        assert resp.status_code == 200
+        assert resp.json()["active_sessions"] == 1
+        assert captured[0] == {"read_only": True}
+        assert captured[-1] == {"closed": True}
 
     def test_gateway_drain_begin_writes_marker(self):
         from gateway import drain_control
