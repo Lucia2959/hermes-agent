@@ -488,6 +488,100 @@ class TestIntegrationWithModelsModule:
         assert zero_row["models"] == []
         assert zero_row["total_models"] == len(expected)
 
+    def test_picker_hides_env_only_builtin_providers_with_config_context(self, monkeypatch):
+        """A stray API-key env var must not expand /model beyond config.yaml.
+
+        ``user_providers={}`` means the caller loaded config and there is no
+        configured ``providers:`` entry for OpenRouter.  The picker should not
+        fall back to the static/OpenRouter catalog just because
+        OPENROUTER_API_KEY exists in the environment.
+        """
+        from hermes_cli.model_switch import list_authenticated_providers
+
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+        monkeypatch.setattr(
+            "hermes_cli.models.cached_provider_model_ids",
+            lambda slug, **kw: ["anthropic/claude-opus-4.8"] if slug == "openrouter" else [],
+        )
+
+        providers = list_authenticated_providers(
+            current_provider="",
+            user_providers={},
+            custom_providers=[],
+            max_models=50,
+        )
+
+        assert all(p["slug"] != "openrouter" for p in providers)
+
+    def test_picker_configured_builtin_uses_discovery_path(self, monkeypatch):
+        """Configured built-ins should still use the shared model discovery path."""
+        from hermes_cli.model_switch import list_authenticated_providers
+
+        calls = []
+
+        def _models(slug, **kwargs):
+            calls.append((slug, kwargs))
+            return ["configured/live-model"]
+
+        monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+        monkeypatch.setattr("hermes_cli.models.cached_provider_model_ids", _models)
+
+        providers = list_authenticated_providers(
+            current_provider="",
+            user_providers={"openrouter": {"models": {"configured/live-model": {}}}},
+            custom_providers=[],
+            max_models=50,
+            refresh=True,
+        )
+
+        openrouter = next((p for p in providers if p["slug"] == "openrouter"), None)
+        assert openrouter is not None
+        assert openrouter["models"] == ["configured/live-model"]
+        assert ("openrouter", {"force_refresh": True}) in calls
+
+    def test_picker_probes_custom_provider_with_only_default_model(self, monkeypatch):
+        """The singular custom ``model:`` field is not a full model allowlist.
+
+        Local/custom OpenAI-compatible endpoints often store one default model
+        but expose the full selectable catalog from /v1/models.
+        """
+        from hermes_cli.model_switch import list_authenticated_providers
+
+        monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda: {})
+        monkeypatch.setattr("hermes_cli.providers.HERMES_OVERLAYS", {})
+
+        captured = {}
+
+        def _fetch(api_key, base_url, **kwargs):
+            captured["api_key"] = api_key
+            captured["base_url"] = base_url
+            captured["kwargs"] = kwargs
+            return ["custom-model-1", "custom-model-2", "custom-model-3"]
+
+        monkeypatch.setattr("hermes_cli.models.fetch_api_models", _fetch)
+
+        providers = list_authenticated_providers(
+            current_provider="custom:mycustomprovider",
+            user_providers={},
+            custom_providers=[
+                {
+                    "name": "MyCustomProvider",
+                    "base_url": "http://localhost:8000/v1",
+                    "model": "custom-model-1",
+                }
+            ],
+            max_models=50,
+        )
+
+        row = next(p for p in providers if p["slug"] == "custom:mycustomprovider")
+        assert captured == {
+            "api_key": "",
+            "base_url": "http://localhost:8000/v1",
+            "kwargs": {"headers": None},
+        }
+        assert row["models"] == ["custom-model-1", "custom-model-2", "custom-model-3"]
+        assert row["total_models"] == 3
+
 
 # -----------------------------------------------------------------------------
 # Drift guard — prevent the in-repo curated lists from going out of sync with
