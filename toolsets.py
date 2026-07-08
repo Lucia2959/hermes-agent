@@ -163,6 +163,18 @@ TOOLSETS = {
         "includes": []
     },
     
+    "moa": {
+        "description": "Advanced reasoning and problem-solving tools",
+        "tools": ["mixture_of_agents"],
+        "includes": []
+    },
+
+    "consultation": {
+        "description": "Frontier model consultation: ask expensive models (Opus, GPT-5.5, etc.) for expert advisory on specific hard problems",
+        "tools": ["consultation.ask"],
+        "includes": []
+    },
+
     "skills": {
         "description": "Access, create, edit, and manage skill documents with specialized instructions and knowledge",
         "tools": ["skills_list", "skill_view", "skill_manage"],
@@ -217,7 +229,13 @@ TOOLSETS = {
         "tools": [],
         "includes": []
     },
-    
+
+    "headroom": {
+        "description": "Tool output compression: retrieve full originals of compressed tool outputs",
+        "tools": ["headroom_retrieve"],
+        "includes": []
+    },
+
     "session_search": {
         "description": "Search and recall past conversations with summarization",
         "tools": ["session_search"],
