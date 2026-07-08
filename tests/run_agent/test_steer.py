@@ -88,6 +88,7 @@ class TestSteerInjection:
         assert "ls output B" in messages[3]["content"]
         assert STEER_MARKER_OPEN in messages[3]["content"]
         assert "please also check auth.log" in messages[3]["content"]
+        assert messages[3]["_steer_applied"] == ["please also check auth.log"]
         # And pending_steer is consumed.
         assert agent._pending_steer is None
 
@@ -139,6 +140,57 @@ class TestSteerInjection:
         assert new_content[0] == {"type": "text", "text": "existing output"}
         assert new_content[1]["type"] == "text"
         assert "extra note" in new_content[1]["text"]
+        assert messages[-1]["_steer_applied"] == ["extra note"]
+
+    def test_persists_already_flushed_tool_result_update(self):
+        class _FakeSessionDB:
+            def __init__(self):
+                self.calls = []
+
+            def update_message_steer(
+                self, session_id, tool_call_id, content, steer_applied
+            ):
+                self.calls.append((session_id, tool_call_id, content, steer_applied))
+                return True
+
+        agent = _bare_agent()
+        agent.session_id = "session-1"
+        agent._session_db = _FakeSessionDB()
+        agent.steer("use the JSON summary")
+        messages = [
+            {
+                "role": "tool",
+                "content": "raw output",
+                "tool_call_id": "call-1",
+            }
+        ]
+
+        agent._apply_pending_steer_to_tool_results(messages, num_tool_msgs=1)
+
+        assert agent._session_db.calls == [
+            (
+                "session-1",
+                "call-1",
+                messages[0]["content"],
+                ["use the JSON summary"],
+            )
+        ]
+
+    def test_multiple_applied_steers_merge_metadata(self):
+        agent = _bare_agent()
+        messages = [
+            {
+                "role": "tool",
+                "content": "raw output",
+                "tool_call_id": "call-1",
+                "_steer_applied": "first",
+            }
+        ]
+
+        agent.steer("second")
+        agent._apply_pending_steer_to_tool_results(messages, num_tool_msgs=1)
+
+        assert messages[0]["_steer_applied"] == ["first", "second"]
 
     def test_restashed_when_no_tool_result_in_batch(self):
         """If the 'batch' contains no tool-role messages (e.g. all skipped
@@ -279,6 +331,22 @@ class TestPreApiCallSteerDrain:
 
 
 class TestSteerMarkerContract:
+    def test_steer_metadata_is_stripped_from_api_copy(self):
+        from agent.conversation_loop import strip_ephemeral_api_fields
+
+        api_msg = {
+            "role": "tool",
+            "content": "tool output",
+            "_steer_applied": ["hi"],
+            "reasoning": "internal",
+            "finish_reason": "tool_calls",
+            "_thinking_prefill": True,
+        }
+
+        strip_ephemeral_api_fields(api_msg)
+
+        assert api_msg == {"role": "tool", "content": "tool output"}
+
     def test_system_prompt_note_describes_the_real_marker(self):
         """The system-prompt note tells the model which marker to trust; it
         must reference the exact open/close the injector emits, or the model
