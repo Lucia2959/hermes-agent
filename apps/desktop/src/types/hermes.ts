@@ -120,7 +120,7 @@ export interface EnvVarInfo {
   url: null | string
 }
 
-export type MemoryProviderFieldKind = 'secret' | 'select' | 'text'
+export type MemoryProviderFieldKind = 'bool' | 'json' | 'number' | 'secret' | 'select' | 'text'
 
 export interface MemoryProviderFieldOption {
   description: string
@@ -130,6 +130,9 @@ export interface MemoryProviderFieldOption {
 
 export interface MemoryProviderField {
   description: string
+  group: string
+  info?: string
+  inline: boolean
   is_set: boolean
   key: string
   kind: MemoryProviderFieldKind
@@ -139,7 +142,15 @@ export interface MemoryProviderField {
   value: string
 }
 
+export interface MemoryProviderAction {
+  description: string
+  key: string
+  label: string
+}
+
 export interface MemoryProviderConfig {
+  actions: MemoryProviderAction[]
+  docs_url: string
   fields: MemoryProviderField[]
   label: string
   name: string
