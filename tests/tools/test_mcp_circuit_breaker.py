@@ -569,3 +569,29 @@ def test_initial_connect_budget_parks_instead_of_exiting_then_revives(monkeypatc
             run_task.cancel()
 
     asyncio.run(_scenario())
+
+
+def test_reset_server_error_clears_both_count_and_timestamp():
+    """_reset_server_error must clear error count AND breaker timestamp."""
+    from tools.mcp_tool import (
+        _bump_server_error,
+        _reset_server_error,
+        _server_error_counts,
+        _server_breaker_opened_at,
+        _lock,
+    )
+
+    name = "test_reset_breaker_srv"
+
+    for _ in range(3):
+        _bump_server_error(name)
+
+    with _lock:
+        assert _server_error_counts.get(name, 0) >= 3
+        assert name in _server_breaker_opened_at
+
+    _reset_server_error(name)
+
+    with _lock:
+        assert _server_error_counts.get(name, 0) == 0
+        assert name not in _server_breaker_opened_at
