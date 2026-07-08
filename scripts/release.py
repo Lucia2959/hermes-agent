@@ -1933,6 +1933,7 @@ AUTHOR_MAP = {
     "wafy.081107@gmail.com": "mahdiwafy",  # PR #60347 salvage (session messages pagination)
     "codeforgenet@icloud.com": "CodeForgeNet",  # PR #47437 salvage (compact_rows blob skip)
     "i@dex.moe": "dexhunter",  # PR #60339 salvage (skills snapshot manifest speedup)
+    "brian@bsweatt.com": "brian717",  # PR #60384 fix (don't let a corrupted hermes_bootstrap brick entry points)
 }
 
 
