@@ -11110,7 +11110,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not history and source.platform and source.platform != Platform.LOCAL and source.platform != Platform.WEBHOOK:
             platform_name = source.platform.value
             env_key = _home_target_env_var(platform_name)
-            if not os.getenv(env_key):
+            # In multiplex mode the per-profile home channel lives in the
+            # active profile's secret scope, not os.environ — read through
+            # get_secret so the notice honors the same per-profile resolution
+            # path as the rest of the gateway.
+            try:
+                from agent.secret_scope import get_secret as _get_secret
+                home_channel_set = bool(_get_secret(env_key))
+            except Exception:
+                home_channel_set = bool(os.getenv(env_key))
+            if not home_channel_set:
                 # Slack dispatches all Hermes commands through a single
                 # parent slash command `/hermes`; bare `/sethome` is not
                 # registered and would fail with "app did not respond".
