@@ -2427,7 +2427,12 @@ class GatewaySlashCommandsMixin:
         thread_env_key = _home_thread_env_var(platform_name)
         thread_id = source.thread_id
 
-        # Save to .env so it persists across restarts
+        # Save to .env so it persists across restarts. ``get_home_channel``
+        # now reads live from the active profile's secret scope, so the
+        # subsequent in-process resolution (cron deliveries, restart
+        # notifications) sees the new value without needing an in-memory
+        # cache update. This is critical in multiplex mode where multiple
+        # profiles share one config instance.
         try:
             from hermes_cli.config import save_env_value
             save_env_value(env_key, str(chat_id))
@@ -2436,20 +2441,6 @@ class GatewaySlashCommandsMixin:
             save_env_value(thread_env_key, str(thread_id or ""))
         except Exception as e:
             return t("gateway.set_home.save_failed", error=e)
-
-        # Keep the running gateway config in sync too. The pre-restart
-        # notification path reads self.config before the process reloads env.
-        if source.platform:
-            platform_config = self.config.platforms.setdefault(
-                source.platform,
-                PlatformConfig(enabled=True),
-            )
-            platform_config.home_channel = HomeChannel(
-                platform=source.platform,
-                chat_id=str(chat_id),
-                name=chat_name,
-                thread_id=str(thread_id) if thread_id else None,
-            )
 
         return t("gateway.set_home.success", name=chat_name, chat_id=chat_id)
 
