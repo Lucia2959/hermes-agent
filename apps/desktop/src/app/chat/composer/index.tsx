@@ -685,7 +685,7 @@ export function ChatBar({
       busyAction={busyAction}
       canSteer={canSteer}
       canSubmit={canSubmit}
-      compactModelPill={poppedOut}
+      compactControls={poppedOut}
       conversation={{
         active: voiceConversationActive,
         level: conversation.level,
@@ -697,6 +697,7 @@ export function ChatBar({
         status: conversation.status
       }}
       disabled={disabled}
+      gateway={gateway}
       hasComposerPayload={hasComposerPayload}
       onDictate={dictate}
       onSteer={steerDraft}
