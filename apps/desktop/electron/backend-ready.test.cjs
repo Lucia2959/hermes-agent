@@ -19,6 +19,7 @@ const os = require('node:os')
 const path = require('node:path')
 
 const {
+  parseReadyPort,
   readDashboardReadyFile,
   waitForDashboardPort,
   waitForDashboardPortAnnouncement,
@@ -91,6 +92,23 @@ test('resolves with a HERMES_BACKEND_READY port (headless `serve`)', async () =>
   const p = waitForDashboardPort(child, 1000)
   child.stdout.emit('data', 'HERMES_BACKEND_READY port=43210\n')
   assert.equal(await p, 43210)
+})
+
+test('parseReadyPort accepts prefixed desktop log lines', () => {
+  assert.equal(
+    parseReadyPort('[hermes] HERMES_BACKEND_READY port=51444'),
+    51444
+  )
+})
+
+test('resolves from initial desktop log output when watcher attaches late', async () => {
+  const child = makeFakeChild()
+  const p = waitForDashboardPort(
+    child,
+    1000,
+    '[hermes] some earlier line\n[hermes] HERMES_BACKEND_READY port=51444'
+  )
+  assert.equal(await p, 51444)
 })
 
 test('parses the port even when the line arrives split across chunks', async () => {
