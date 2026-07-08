@@ -15192,6 +15192,8 @@ async def pty_ws(ws: WebSocket) -> None:
 
 
     attach_token = ws.query_params.get("attach") or None
+    if attach_token is not None and (resume or profile):
+        attach_token = f"{attach_token}\0{profile or ''}\0{resume or ''}"
 
     def _spawn():
         return PtyBridge.spawn(argv, cwd=cwd, env=env)
