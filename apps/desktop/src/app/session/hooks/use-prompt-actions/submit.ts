@@ -21,9 +21,9 @@ import {
   _submitInFlight,
   type GatewayRequest,
   inlineErrorMessage,
+  isGatewayTimeoutError,
   isProviderSetupError,
   isSessionBusyError,
-  isGatewayTimeoutError,
   isSessionNotFoundError,
   type SubmitTextOptions,
   withSessionBusyRetry
@@ -113,9 +113,15 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         return false
       }
 
+      const targetStoredSessionId = options?.storedSessionId ?? selectedStoredSessionIdRef.current
+      const targetIsCurrentView = !targetStoredSessionId || targetStoredSessionId === selectedStoredSessionIdRef.current
+      let sessionId: null | string = options?.sessionId ?? activeSessionId
+
       // One submit in flight per session — drop any concurrent re-fire so a
       // stalled turn can't stack the same prompt into multiple real turns.
-      const submitLockKey = selectedStoredSessionIdRef.current || activeSessionId || '__pending_new__'
+      // The foreground ChatBar drainer and the background drainer can briefly
+      // overlap during session switches; this per-session lock makes that safe.
+      const submitLockKey = targetStoredSessionId || sessionId || '__pending_new__'
 
       if (_submitInFlight.has(submitLockKey)) {
         return false
@@ -142,9 +148,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
       const releaseBusy = () => {
         releaseSubmitLock()
-        setMutableRef(busyRef, false)
-        setBusy(false)
-        setAwaitingResponse(false)
+
+        if (targetIsCurrentView) {
+          setMutableRef(busyRef, false)
+          setBusy(false)
+          setAwaitingResponse(false)
+        }
       }
 
       // Idempotent optimistic insert — re-running with the resolved sessionId
@@ -166,7 +175,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // (what made drained-after-interrupt sends go silent).
             interrupted: false
           }),
-          selectedStoredSessionIdRef.current
+          targetStoredSessionId
         )
 
       // After sync rewrites refs, refresh the optimistic message in place so the
@@ -178,12 +187,14 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             ...state,
             messages: state.messages.map(message => (message.id === optimisticId ? buildUserMessage() : message))
           }),
-          selectedStoredSessionIdRef.current
+          targetStoredSessionId
         )
 
       const dropOptimistic = (sid: null | string) => {
         if (!sid) {
-          setMessages(current => current.filter(m => m.id !== optimisticId))
+          if (targetIsCurrentView) {
+            setMessages(current => current.filter(m => m.id !== optimisticId))
+          }
 
           return
         }
@@ -197,44 +208,51 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             awaitingResponse: false,
             pendingBranchGroup: null
           }),
-          selectedStoredSessionIdRef.current
+          targetStoredSessionId
         )
       }
 
-      setMutableRef(busyRef, true)
-      setBusy(true)
-      setAwaitingResponse(true)
-      clearNotifications()
-
-      let sessionId: null | string = activeSessionId
+      if (targetIsCurrentView) {
+        setMutableRef(busyRef, true)
+        setBusy(true)
+        setAwaitingResponse(true)
+        clearNotifications()
+      }
 
       if (sessionId) {
         seedOptimistic(sessionId)
-      } else {
+      } else if (!targetStoredSessionId) {
         setMessages(current => [...current, buildUserMessage()])
       }
 
-      if (!sessionId && selectedStoredSessionIdRef.current) {
-        // A stored session is SELECTED but its runtime binding is gone (the
-        // live session was orphan-reaped, or a timeout/reconnect cleared
-        // activeSessionId). Continuing the selected conversation must mean
-        // resuming it — minting a brand-new backend session here silently
-        // splits the user's chat in two (#55578 symptom b). Only fall through
-        // to session creation when NO stored session is selected (a genuine
-        // new-chat draft).
+      if (!sessionId && targetStoredSessionId) {
+        // A target stored session exists but its runtime binding is gone (the
+        // live session was orphan-reaped, a timeout/reconnect cleared
+        // activeSessionId, or a background queue drain only has the durable id).
+        // Continue that target conversation via session.resume. Only a genuine
+        // new-chat draft (no target stored id) should create a fresh session.
         try {
           const resumed = await requestGateway<{ session_id: string }>('session.resume', {
-            session_id: selectedStoredSessionIdRef.current
+            session_id: targetStoredSessionId,
+            source: 'desktop'
           })
 
-          if (resumed?.session_id) {
-            sessionId = resumed.session_id
+          sessionId = resumed?.session_id ?? null
+
+          if (sessionId && targetIsCurrentView) {
             activeSessionIdRef.current = sessionId
           }
-        } catch {
-          // Resume failed (session gone from state.db, gateway hiccup) —
-          // fall through to creating a fresh session rather than dead-ending
-          // the user's message.
+        } catch (err) {
+          if (!targetIsCurrentView || options?.fromQueue) {
+            dropOptimistic(null)
+            releaseBusy()
+
+            return false
+          }
+
+          // Resume failed for the visible selected session (session gone from
+          // state.db, gateway hiccup) — fall through to creating a fresh session
+          // rather than dead-ending the user's message.
         }
 
         if (sessionId) {
@@ -248,7 +266,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         } catch (err) {
           dropOptimistic(null)
           releaseBusy()
-          notifyError(err, copy.sessionUnavailable)
+
+          if (targetIsCurrentView) {
+            notifyError(err, copy.sessionUnavailable)
+          }
 
           return false
         }
@@ -256,7 +277,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         if (!sessionId) {
           dropOptimistic(null)
           releaseBusy()
-          notify({ kind: 'error', title: copy.sessionUnavailable, message: copy.createSessionFailed })
+
+          if (targetIsCurrentView) {
+            notify({ kind: 'error', title: copy.sessionUnavailable, message: copy.createSessionFailed })
+          }
 
           return false
         }
@@ -286,9 +310,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             requestGateway('prompt.submit', { session_id: sessionId, text }, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
           )
         } catch (firstErr) {
+          const recoverStoredSessionId = targetStoredSessionId ?? selectedStoredSessionIdRef.current
+
           if (
             (isSessionNotFoundError(firstErr) || isGatewayTimeoutError(firstErr)) &&
-            selectedStoredSessionIdRef.current
+            recoverStoredSessionId
           ) {
             // Re-register the session in the gateway and get a fresh live ID.
             // Timeouts recover the same way as "session not found": a starved
@@ -296,14 +322,17 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // the stored session is fine — resume + retry instead of erroring
             // out and losing the session binding.
             const resumed = await requestGateway<{ session_id: string }>('session.resume', {
-              session_id: selectedStoredSessionIdRef.current,
+              session_id: recoverStoredSessionId,
               source: 'desktop'
             })
 
             const recoveredId = resumed?.session_id
 
             if (recoveredId) {
-              activeSessionIdRef.current = recoveredId
+              if (targetIsCurrentView) {
+                activeSessionIdRef.current = recoveredId
+              }
+
               await withSessionBusyRetry(() =>
                 requestGateway('prompt.submit', { session_id: recoveredId, text }, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
               )
@@ -340,31 +369,37 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         const message = inlineErrorMessage(err, copy.promptFailed)
 
-        updateSessionState(sessionId, state => ({
-          ...state,
-          messages: [
-            ...state.messages,
-            {
-              id: `assistant-error-${Date.now()}`,
-              role: 'assistant',
-              parts: [],
-              error: message || copy.promptFailed,
-              branchGroupId: state.pendingBranchGroup ?? undefined
-            }
-          ],
-          busy: false,
-          awaitingResponse: false,
-          pendingBranchGroup: null,
-          sawAssistantPayload: true
-        }))
+        updateSessionState(
+          sessionId,
+          state => ({
+            ...state,
+            messages: [
+              ...state.messages,
+              {
+                id: `assistant-error-${Date.now()}`,
+                role: 'assistant',
+                parts: [],
+                error: message || copy.promptFailed,
+                branchGroupId: state.pendingBranchGroup ?? undefined
+              }
+            ],
+            busy: false,
+            awaitingResponse: false,
+            pendingBranchGroup: null,
+            sawAssistantPayload: true
+          }),
+          targetStoredSessionId
+        )
 
-        if (isProviderSetupError(err)) {
+        if (targetIsCurrentView && isProviderSetupError(err)) {
           requestDesktopOnboarding(copy.providerCredentialRequired)
 
           return false
         }
 
-        notifyError(err, copy.promptFailed)
+        if (targetIsCurrentView) {
+          notifyError(err, copy.promptFailed)
+        }
 
         return false
       }
