@@ -63,6 +63,47 @@ test('Windows bootstrap recovery chooses --update when any real-install signal i
   )
 })
 
+test('desktop update handoff resolves updater and markers across profile homes', () => {
+  const source = readMain()
+  assert.match(source, /function hermesHomeCandidates\(\)/, 'desktop must enumerate active and base Hermes homes')
+  assert.match(
+    source,
+    /path\.basename\(parent\)\.toLowerCase\(\) === 'profiles'/,
+    'profile homes must be recognized by their <root>/profiles/<name> shape'
+  )
+
+  const resolverStart = source.indexOf('function resolveUpdaterBinary()')
+  assert.notEqual(resolverStart, -1, 'resolveUpdaterBinary must exist')
+  const resolverEnd = source.indexOf('\nfunction ', resolverStart + 1)
+  const resolver = source.slice(resolverStart, resolverEnd === -1 ? undefined : resolverEnd)
+  assert.match(
+    resolver,
+    /for \(const hermesHome of hermesHomeCandidates\(\)\)/,
+    'updater resolution must check the base Hermes home when HERMES_HOME is profile-scoped'
+  )
+  assert.doesNotMatch(
+    resolver,
+    /const candidate = path\.join\(HERMES_HOME, name\)\s*\n\s*return fileExists\(candidate\) \? candidate : null/,
+    'updater resolution regressed to checking only the active HERMES_HOME'
+  )
+
+  assert.match(
+    source,
+    /function writeUpdateMarkers\(primaryHermesHome, pid\)/,
+    'handoff must pre-write markers in every home a relaunched desktop may inspect'
+  )
+  assert.match(
+    source,
+    /const handoffHome = updaterHermesHome\(updater\)[\s\S]*?HERMES_HOME: handoffHome/,
+    'updater handoff must run with the Hermes home that contains the staged updater'
+  )
+  assert.match(
+    source,
+    /pathWithHermesManagedNodeForHome\(handoffHome, venvBin\)/,
+    'updater handoff PATH must use the same Hermes home as the staged updater'
+  )
+})
+
 test('unwrapWindowsVenvHermesCommand smoke-tests the venv python before trusting it', () => {
   const source = readMain()
   const fnStart = source.indexOf('function unwrapWindowsVenvHermesCommand(')

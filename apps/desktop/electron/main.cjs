@@ -331,11 +331,20 @@ function resolveHermesHome() {
 
 const HERMES_HOME = resolveHermesHome()
 
-function hermesManagedNodePathEntries() {
+function hermesHomeCandidates() {
+  const candidates = [HERMES_HOME]
+  const parent = path.dirname(HERMES_HOME)
+  if (path.basename(parent).toLowerCase() === 'profiles') {
+    candidates.push(path.dirname(parent))
+  }
+  return [...new Set(candidates)]
+}
+
+function hermesManagedNodePathEntries(hermesHome = HERMES_HOME) {
   // NOTE: keep this ordering in sync with iter_hermes_node_dirs() in
   // hermes_constants.py — this Node main process cannot import the Python
   // module, so the platform-ordering rule is mirrored here.
-  const root = path.join(HERMES_HOME, 'node')
+  const root = path.join(hermesHome, 'node')
   const bin = path.join(root, 'bin')
   const entries = IS_WINDOWS ? [root, bin] : [bin, root]
   return entries.filter(directoryExists)
@@ -343,6 +352,10 @@ function hermesManagedNodePathEntries() {
 
 function pathWithHermesManagedNode(...entries) {
   return [...hermesManagedNodePathEntries(), ...entries, process.env.PATH].filter(Boolean).join(path.delimiter)
+}
+
+function pathWithHermesManagedNodeForHome(hermesHome, ...entries) {
+  return [...hermesManagedNodePathEntries(hermesHome), ...entries, process.env.PATH].filter(Boolean).join(path.delimiter)
 }
 
 // ACTIVE_HERMES_ROOT — the canonical mutable Hermes install. Same path
@@ -1262,10 +1275,20 @@ const UPDATE_HANDOFF_DWELL_MS = 2500
 // Emits a boot-progress phase so the renderer shows "Update in progress…"
 // rather than a frozen splash. Returns true if it parked at all.
 async function waitForUpdateToFinish() {
-  let marker = readLiveUpdateMarker(HERMES_HOME)
+  const readMarker = () => {
+    for (const hermesHome of hermesHomeCandidates()) {
+      const marker = readLiveUpdateMarker(hermesHome)
+      if (marker) return { ...marker, hermesHome }
+    }
+    return null
+  }
+
+  let marker = readMarker()
   if (!marker) return false
 
-  rememberLog(`[updates] update in progress (pid=${marker.pid}); deferring backend start until it finishes`)
+  rememberLog(
+    `[updates] update in progress (pid=${marker.pid}, home=${marker.hermesHome}); deferring backend start until it finishes`
+  )
   const deadline = Date.now() + UPDATE_WAIT_TIMEOUT_MS
   while (marker && Date.now() < deadline) {
     await advanceBootProgress(
@@ -1274,7 +1297,7 @@ async function waitForUpdateToFinish() {
       12
     )
     await new Promise(r => setTimeout(r, UPDATE_WAIT_POLL_MS))
-    marker = readLiveUpdateMarker(HERMES_HOME)
+    marker = readMarker()
   }
   if (marker) {
     rememberLog('[updates] update still in progress after wait timeout; starting backend anyway')
@@ -2047,8 +2070,31 @@ let isQuittingForHandoff = false
 // installer); callers degrade gracefully.
 function resolveUpdaterBinary() {
   const name = IS_WINDOWS ? 'hermes-setup.exe' : 'hermes-setup'
-  const candidate = path.join(HERMES_HOME, name)
-  return fileExists(candidate) ? candidate : null
+  for (const hermesHome of hermesHomeCandidates()) {
+    const candidate = path.join(hermesHome, name)
+    if (fileExists(candidate)) {
+      if (hermesHome !== HERMES_HOME) {
+        rememberLog(`[updates] resolved staged updater from base Hermes home: ${candidate}`)
+      }
+      return candidate
+    }
+  }
+  return null
+}
+
+function updaterHermesHome(updater) {
+  return updater ? path.dirname(updater) : HERMES_HOME
+}
+
+function resolveUpdateRootForHermesHome(hermesHome) {
+  return hermesHome === HERMES_HOME ? resolveUpdateRoot() : path.join(hermesHome, 'hermes-agent')
+}
+
+function writeUpdateMarkers(primaryHermesHome, pid) {
+  const homes = [...new Set([primaryHermesHome, ...hermesHomeCandidates()].filter(Boolean))]
+  for (const hermesHome of homes) {
+    writeUpdateMarker(hermesHome, pid)
+  }
 }
 
 function repairMacUpdaterHelper(updater) {
@@ -2271,7 +2317,8 @@ async function applyUpdates(opts = {}) {
     })
     repairMacUpdaterHelper(updater)
 
-    const updateRoot = resolveUpdateRoot()
+    const handoffHome = updaterHermesHome(updater)
+    const updateRoot = resolveUpdateRootForHermesHome(handoffHome)
     const { branch: configuredBranch } = readDesktopUpdateConfig()
     const branch = await resolveHealedBranch(updateRoot, configuredBranch || DEFAULT_UPDATE_BRANCH)
     const updaterArgs = ['--update', '--branch', branch]
@@ -2303,11 +2350,11 @@ async function applyUpdates(opts = {}) {
     // Detached so the updater outlives this process — it needs us GONE before
     // `hermes update` will run (the venv shim is locked while we live).
     const child = spawn(updater, updaterArgs, {
-      cwd: HERMES_HOME,
+      cwd: handoffHome,
       env: {
         ...process.env,
-        HERMES_HOME,
-        PATH: pathWithHermesManagedNode(venvBin)
+        HERMES_HOME: handoffHome,
+        PATH: pathWithHermesManagedNodeForHome(handoffHome, venvBin)
       },
       detached: true,
       stdio: 'ignore',
@@ -2323,7 +2370,7 @@ async function applyUpdates(opts = {}) {
     // waitForUpdateToFinish() gate sees a live update and parks instead.
     // The updater overwrites this with its own PID later; same format.
     if (Number.isInteger(child.pid)) {
-      writeUpdateMarker(HERMES_HOME, child.pid)
+      writeUpdateMarkers(handoffHome, child.pid)
     }
 
     rememberLog(`[updates] launched updater: ${updater} ${updaterArgs.join(' ')}; exiting desktop to release venv shim`)
@@ -2350,7 +2397,8 @@ async function handOffWindowsBootstrapRecovery(reason) {
   const updater = resolveUpdaterBinary()
   if (!updater) return false
 
-  const updateRoot = resolveUpdateRoot()
+  const handoffHome = updaterHermesHome(updater)
+  const updateRoot = resolveUpdateRootForHermesHome(handoffHome)
   const { branch: configuredBranch } = readDesktopUpdateConfig()
   const branch = directoryExists(path.join(updateRoot, '.git'))
     ? await resolveHealedBranch(updateRoot, configuredBranch || DEFAULT_UPDATE_BRANCH)
@@ -2371,11 +2419,11 @@ async function handOffWindowsBootstrapRecovery(reason) {
   await releaseBackendLockForUpdate(updateRoot)
 
   const child = spawn(updater, updaterArgs, {
-    cwd: HERMES_HOME,
+    cwd: handoffHome,
     env: {
       ...process.env,
-      HERMES_HOME,
-      PATH: pathWithHermesManagedNode(venvBin)
+      HERMES_HOME: handoffHome,
+      PATH: pathWithHermesManagedNodeForHome(handoffHome, venvBin)
     },
     detached: true,
     stdio: 'ignore',
@@ -2387,7 +2435,7 @@ async function handOffWindowsBootstrapRecovery(reason) {
   // hand-off has the same window where the renderer can respawn a backend
   // before the updater writes its own marker.
   if (Number.isInteger(child.pid)) {
-    writeUpdateMarker(HERMES_HOME, child.pid)
+    writeUpdateMarkers(handoffHome, child.pid)
   }
 
   rememberLog(
