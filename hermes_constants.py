@@ -110,6 +110,20 @@ def get_hermes_home() -> Path:
     return _get_platform_default_hermes_home()
 
 
+def get_process_hermes_home() -> Path:
+    """Return this process's launch HERMES_HOME, ignoring profile overrides.
+
+    Profile-scoped dashboard handlers temporarily redirect ``get_hermes_home()``
+    via a ContextVar (``?profile=`` chat/config/skills paths). Machine-level
+    dashboard assets such as ``dashboard-themes/`` belong to the process launch
+    profile and must not follow those transient overrides.
+    """
+    val = os.environ.get("HERMES_HOME", "").strip()
+    if val:
+        return Path(val)
+    return _get_platform_default_hermes_home()
+
+
 def get_default_hermes_root() -> Path:
     """Return the root Hermes directory for profile-level operations.
 
