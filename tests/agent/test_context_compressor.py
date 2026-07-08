@@ -46,6 +46,61 @@ class TestShouldCompress:
 
 
 
+class TestSummaryUsageCapture:
+    """#58592 — summarizer LLM token usage must be captured for accounting."""
+
+    def test_captures_usage_from_object(self, compressor):
+        from types import SimpleNamespace
+        resp = SimpleNamespace(usage=SimpleNamespace(
+            prompt_tokens=1200, completion_tokens=300, total_tokens=1500))
+        compressor._capture_summary_usage(resp)
+        assert compressor._last_summary_usage == {
+            "prompt_tokens": 1200,
+            "completion_tokens": 300,
+            "total_tokens": 1500,
+        }
+
+    def test_captures_usage_from_dict(self, compressor):
+        from types import SimpleNamespace
+        resp = SimpleNamespace(usage={"prompt_tokens": 10, "completion_tokens": 5})
+        compressor._capture_summary_usage(resp)
+        # total_tokens missing -> derived from prompt + completion
+        assert compressor._last_summary_usage["total_tokens"] == 15
+
+    def test_missing_usage_leaves_none(self, compressor):
+        from types import SimpleNamespace
+        compressor._last_summary_usage = None
+        compressor._capture_summary_usage(SimpleNamespace(usage=None))
+        assert compressor._last_summary_usage is None
+
+    def test_zeroed_usage_not_recorded(self, compressor):
+        from types import SimpleNamespace
+        compressor._last_summary_usage = None
+        resp = SimpleNamespace(usage=SimpleNamespace(
+            prompt_tokens=0, completion_tokens=0, total_tokens=0))
+        compressor._capture_summary_usage(resp)
+        assert compressor._last_summary_usage is None
+
+    def test_consume_returns_and_clears(self, compressor):
+        compressor._last_summary_usage = {
+            "prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        first = compressor.consume_summary_usage()
+        assert first == {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        # Second consume returns None — folded exactly once.
+        assert compressor.consume_summary_usage() is None
+
+    def test_non_numeric_fields_coerce_to_zero(self, compressor):
+        from types import SimpleNamespace
+        resp = SimpleNamespace(usage=SimpleNamespace(
+            prompt_tokens="oops", completion_tokens=None, total_tokens=42))
+        compressor._capture_summary_usage(resp)
+        assert compressor._last_summary_usage == {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 42,
+        }
+
+
 class TestUpdateFromResponse:
     def test_updates_fields(self, compressor):
         compressor.awaiting_real_usage_after_compression = True
