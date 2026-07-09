@@ -5,6 +5,8 @@
 // like navigate / theme); labels come from i18n (`t.keybinds.actions[id]`). To
 // add a hotkey, add a row here and a handler there — nothing else.
 
+import { registry } from '@/contrib/registry'
+
 import { IS_MAC } from './combo'
 
 export type KeybindCategory = 'composer' | 'profiles' | 'session' | 'navigation' | 'view'
@@ -22,6 +24,8 @@ export interface KeybindActionMeta {
   category: KeybindCategory
   /** Default combos. Empty = shipped unbound (user can assign one). */
   defaults: readonly string[]
+  /** Display label for CONTRIBUTED actions (built-ins use i18n). */
+  label?: string
 }
 
 // Positional switch slots for *named* profiles: ⌘1…⌘9 for profiles 1-9, then
@@ -119,14 +123,58 @@ export const KEYBIND_ACTION_IDS: readonly string[] = KEYBIND_ACTIONS.map(action 
 
 const ACTION_BY_ID = new Map(KEYBIND_ACTIONS.map(action => [action.id, action]))
 
+// ── Contributed actions — the `keybinds` registry area ──────────────────────
+// Same declarative schema as every other surface: a data contribution carries
+// the action's metadata AND its handler. Contributed actions are first-class:
+// they dispatch, appear in the panel, are rebindable, and their overrides
+// persist exactly like built-ins. Built-in ids can't be shadowed.
+
+export const KEYBINDS_AREA = 'keybinds'
+
+/** Payload of a `keybinds` data contribution. */
+export interface KeybindContribution {
+  id: string
+  /** Panel section. Defaults to `view`. */
+  category?: KeybindCategory
+  /** Default combos (canonical form, e.g. `mod+shift+\\`). Empty = unbound. */
+  defaults?: readonly string[]
+  label: string
+  run: () => void
+}
+
+export function contributedKeybinds(): KeybindContribution[] {
+  return registry
+    .getArea(KEYBINDS_AREA)
+    .map(c => c.data as KeybindContribution)
+    .filter(k => Boolean(k?.id && k.label) && typeof k?.run === 'function' && !ACTION_BY_ID.has(k.id))
+}
+
+/** Built-ins + contributed, one metadata list (panel, bindings, conflicts). */
+export function allKeybindActions(): KeybindActionMeta[] {
+  return [
+    ...KEYBIND_ACTIONS,
+    ...contributedKeybinds().map(k => ({
+      id: k.id,
+      category: k.category ?? ('view' as const),
+      defaults: k.defaults ?? [],
+      label: k.label
+    }))
+  ]
+}
+
 export function keybindAction(id: string): KeybindActionMeta | undefined {
-  return ACTION_BY_ID.get(id)
+  return ACTION_BY_ID.get(id) ?? allKeybindActions().find(action => action.id === id)
+}
+
+/** The contributed handler for an action id (built-ins wire theirs in use-keybinds). */
+export function contributedKeybindHandler(id: string): (() => void) | undefined {
+  return contributedKeybinds().find(k => k.id === id)?.run
 }
 
 export type KeybindBindings = Record<string, string[]>
 
 export function defaultBindings(): KeybindBindings {
-  return Object.fromEntries(KEYBIND_ACTIONS.map(action => [action.id, [...action.defaults]]))
+  return Object.fromEntries(allKeybindActions().map(action => [action.id, [...action.defaults]]))
 }
 
 // Fixed, non-rebindable shortcuts surfaced read-only in the panel so the map is

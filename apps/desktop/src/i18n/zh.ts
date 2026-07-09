@@ -180,7 +180,9 @@ export const zh: Translations = {
     unmuteHaptics: '开启触感反馈',
     openSettings: '打开设置',
     openStarmap: '打开记忆图谱',
-    openKeybinds: '键盘快捷键'
+    openKeybinds: '键盘快捷键',
+    layoutEditor: '布局编辑器',
+    layoutEditorTitle: '布局编辑器 — ⌘ 点击重置布局'
   },
 
   keybinds: {
@@ -302,7 +304,21 @@ export const zh: Translations = {
       mcp: 'MCP',
       archivedChats: '已归档对话',
       about: '关于',
-      notifications: '通知'
+      notifications: '通知',
+      plugins: '插件'
+    },
+    plugins: {
+      title: '桌面插件',
+      blurb: '加载到此应用中的界面扩展——随构建捆绑，或放入 desktop-plugins 文件夹（包括 Hermes 编写的插件）。禁用会即时卸载插件并在重启后保持。',
+      count: n => `已安装 ${n} 个`,
+      openFolder: '打开插件文件夹',
+      rescan: '重新扫描',
+      reveal: '在文件管理器中显示',
+      enable: '启用',
+      disable: '禁用',
+      failed: '失败',
+      empty: '尚未安装桌面插件。',
+      kinds: { bundled: '内置', disk: '磁盘', runtime: '运行时' }
     },
     notifications: {
       title: '通知',
@@ -1126,6 +1142,7 @@ export const zh: Translations = {
     goTo: '前往',
     goToSession: '前往会话',
     branches: '分支',
+    commands: '命令',
     startInBranch: branch => `在 ${branch} 中开始新对话`,
     commandCenter: '命令中心',
     appearance: '外观',
@@ -1754,6 +1771,7 @@ export const zh: Translations = {
       rename: '重命名',
       archive: '归档',
       newWindow: '新窗口',
+      openInSplit: '在分屏中打开',
       copyIdFailed: '无法复制会话 ID',
       actionsFor: title => `${title} 的操作`,
       sessionActions: '会话操作',

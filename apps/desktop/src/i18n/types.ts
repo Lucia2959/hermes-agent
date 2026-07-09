@@ -228,6 +228,8 @@ export interface Translations {
     openSettings: string
     openStarmap: string
     openKeybinds: string
+    layoutEditor: string
+    layoutEditorTitle: string
   }
 
   keybinds: {
@@ -273,6 +275,20 @@ export interface Translations {
       archivedChats: string
       about: string
       notifications: string
+      plugins: string
+    }
+    plugins: {
+      title: string
+      blurb: string
+      count: (n: number) => string
+      openFolder: string
+      rescan: string
+      reveal: string
+      enable: string
+      disable: string
+      failed: string
+      empty: string
+      kinds: { bundled: string; disk: string; runtime: string }
     }
     notifications: {
       title: string
@@ -829,6 +845,7 @@ export interface Translations {
     goTo: string
     goToSession: string
     branches: string
+    commands: string
     startInBranch: (branch: string) => string
     commandCenter: string
     appearance: string
@@ -1308,6 +1325,7 @@ export interface Translations {
       rename: string
       archive: string
       newWindow: string
+      openInSplit: string
       copyIdFailed: string
       actionsFor: (title: string) => string
       sessionActions: string
