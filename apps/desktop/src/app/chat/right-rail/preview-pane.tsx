@@ -1,15 +1,16 @@
 import { useStore } from '@nanostores/react'
-import type { PointerEvent as ReactPointerEvent } from 'react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import type { SetTitlebarToolGroup, TitlebarTool } from '@/app/shell/titlebar-controls'
 import { Tip } from '@/components/ui/tooltip'
 import { type Translations, useI18n } from '@/i18n'
 import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
-import { Bug } from '@/lib/icons'
+import { Bug, ExternalLink, Pencil, RefreshCw, Search, X } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { notify, notifyError } from '@/store/notifications'
 import { $previewServerRestart, failPreviewServerRestart, type PreviewTarget } from '@/store/preview'
+import { $activeSessionId, $selectedStoredSessionId } from '@/store/session'
 
 import {
   clampConsoleHeight,
@@ -21,15 +22,20 @@ import {
 } from './preview-console'
 import { type ConsoleEntry, createPreviewConsoleState } from './preview-console-state'
 import { LocalFilePreview, PreviewEmptyState } from './preview-file'
+import { PREVIEW_RATIO_PRESETS, type PreviewRatioPreset, previewWidthForRatio } from './preview-sizing'
 
 type PreviewWebview = HTMLElement & {
   closeDevTools?: () => void
+  findInPage?: (text: string, options?: { findNext?: boolean; forward?: boolean; matchCase?: boolean }) => number
   getURL?: () => string
   isDevToolsOpened?: () => boolean
   openDevTools?: () => void
   reload?: () => void
   reloadIgnoringCache?: () => void
+  stopFindInPage?: (action?: 'activateSelection' | 'clearSelection' | 'keepSelection') => void
 }
+
+type PreviewEngine = 'detecting' | 'electron-webview' | 'iframe-fallback' | 'local-file'
 
 interface PreviewPaneProps {
   embedded?: boolean
@@ -47,6 +53,31 @@ interface PreviewLoadErrorState {
 
 const FILE_RELOAD_DEBOUNCE_MS = 200
 const SERVER_RESTART_TIMEOUT_MS = 45_000
+const PREVIEW_WEBVIEW_PARTITION_PREFIX = 'persist:hermes-preview'
+
+function previewWebviewPartition(sessionId: string | null | undefined): string {
+  const safeSessionId = sessionId
+    ?.trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 80)
+
+  return safeSessionId ? `${PREVIEW_WEBVIEW_PARTITION_PREFIX}-${safeSessionId}` : PREVIEW_WEBVIEW_PARTITION_PREFIX
+}
+
+function normalizePreviewAddress(value: string): string {
+  const trimmed = value.trim()
+
+  if (!trimmed) {
+    return ''
+  }
+
+  if (/^(https?:|file:|data:|blob:)/i.test(trimmed)) {
+    return trimmed
+  }
+
+  return `https://${trimmed}`
+}
 
 function loadErrorTitle(error: PreviewLoadErrorState, copy: Translations['preview']['web']): string {
   const description = error.description.toLowerCase()
@@ -130,8 +161,10 @@ export function PreviewPane({
   const { t } = useI18n()
   const copy = t.preview.web
   const [consoleState] = useState(() => createPreviewConsoleState())
+  const addressInputRef = useRef<HTMLInputElement | null>(null)
   const consoleBodyRef = useRef<HTMLDivElement | null>(null)
   const consoleShouldStickRef = useRef(true)
+  const findInputRef = useRef<HTMLInputElement | null>(null)
   const hostRef = useRef<HTMLDivElement | null>(null)
   const lastReloadRequestRef = useRef(reloadRequest)
   const lastRestartEventRef = useRef('')
@@ -140,16 +173,34 @@ export function PreviewPane({
   const previewServerRestart = useStore($previewServerRestart)
   const consoleHeight = useStore(consoleState.$height)
   const consoleOpen = useStore(consoleState.$open)
+  const activeSessionId = useStore($activeSessionId)
+  const selectedStoredSessionId = useStore($selectedStoredSessionId)
   const [currentUrl, setCurrentUrl] = useState(target.url)
+  const [addressDraft, setAddressDraft] = useState(target.url)
+  const [annotationOverlayOpen, setAnnotationOverlayOpen] = useState(false)
+  const [debugOverlayOpen, setDebugOverlayOpen] = useState(false)
+  const [devtoolsAvailable, setDevtoolsAvailable] = useState(false)
   const [devtoolsOpen, setDevtoolsOpen] = useState(false)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findStatus, setFindStatus] = useState('')
+  const [previewEngine, setPreviewEngine] = useState<PreviewEngine>('detecting')
+  const [previewFrameWidth, setPreviewFrameWidth] = useState<number | null>(null)
+  const [activeRatioLabel, setActiveRatioLabel] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<PreviewLoadErrorState | null>(null)
   const [localReloadKey, setLocalReloadKey] = useState(0)
   const isWebPreview = target.kind === 'url' || (target.previewKind === 'html' && target.renderMode !== 'source')
   const currentLabel = compactUrl(currentUrl)
+  const webviewPartition = previewWebviewPartition(selectedStoredSessionId || activeSessionId)
 
   const previewLabel =
     target.label && target.label.replace(/\/$/, '') !== currentLabel.replace(/\/$/, '') ? target.label : currentLabel
+
+  const previewFrameStyle = useMemo<CSSProperties>(
+    () => ({ width: previewFrameWidth === null ? '100%' : `${previewFrameWidth}px` }),
+    [previewFrameWidth]
+  )
 
   const restartingServer =
     previewServerRestart?.status === 'running' &&
@@ -221,12 +272,121 @@ export function PreviewPane({
     }
   }, [isWebPreview])
 
+  const applyPreviewRatio = useCallback((preset: PreviewRatioPreset) => {
+    const height = previewContentRef.current?.getBoundingClientRect().height ?? 0
+
+    // A responsive preset should size the page viewport inside the preview pane,
+    // not mutate the PaneShell track. Mutating the outer pane was what made the
+    // preview spill across the chat surface after choosing desktop/ultrawide.
+    setPreviewFrameWidth(previewWidthForRatio({ height, ratio: preset.ratio }))
+    setActiveRatioLabel(`${preset.label} ${preset.ratioLabel}`)
+  }, [])
+
+  const fitPreviewToPane = useCallback(() => {
+    setPreviewFrameWidth(null)
+    setActiveRatioLabel(null)
+  }, [])
+
+
+  const navigatePreview = useCallback((rawAddress: string) => {
+    const nextUrl = normalizePreviewAddress(rawAddress)
+
+    if (!nextUrl) {
+      setAddressDraft(currentUrl)
+
+      return
+    }
+
+    setLoadError(null)
+    setLoading(true)
+    setCurrentUrl(nextUrl)
+    setAddressDraft(nextUrl)
+
+    const webview = webviewRef.current
+
+    if (webview) {
+      webview.setAttribute('src', nextUrl)
+
+      if (webview instanceof HTMLIFrameElement) {
+        webview.src = nextUrl
+      }
+    }
+  }, [currentUrl])
+
   const appendConsoleEntry = useCallback(
     (entry: Omit<ConsoleEntry, 'id'>) => {
       consoleShouldStickRef.current = isNearConsoleBottom(consoleBodyRef.current)
       consoleState.append(entry)
     },
     [consoleState]
+  )
+
+  const openPreviewExternally = useCallback(() => {
+    if (!currentUrl) {
+      return
+    }
+
+    if (window.hermesDesktop?.openExternal) {
+      void window.hermesDesktop.openExternal(currentUrl)
+
+      return
+    }
+
+    window.open(currentUrl, '_blank', 'noopener,noreferrer')
+  }, [currentUrl])
+
+  const focusAddressBar = useCallback(() => {
+    addressInputRef.current?.focus()
+    addressInputRef.current?.select()
+  }, [])
+
+  const openFindBar = useCallback(() => {
+    setFindOpen(true)
+  }, [])
+
+  const closeFindBar = useCallback(() => {
+    webviewRef.current?.stopFindInPage?.('clearSelection')
+    setFindOpen(false)
+    setFindStatus('')
+  }, [])
+
+  const runPreviewFind = useCallback((query: string, options: { findNext?: boolean; forward?: boolean } = {}) => {
+    const trimmed = query.trim()
+    const webview = webviewRef.current
+
+    if (!trimmed) {
+      webview?.stopFindInPage?.('clearSelection')
+      setFindStatus('')
+
+      return
+    }
+
+    if (webview?.findInPage) {
+      webview.findInPage(trimmed, {
+        findNext: options.findNext ?? false,
+        forward: options.forward ?? true
+      })
+      setFindStatus('Searching preview')
+
+      return
+    }
+
+    setFindStatus('Find is limited in browser iframe fallback. Open externally or use the page’s own search.')
+  }, [])
+
+  const updateFindQuery = useCallback(
+    (next: string) => {
+      setFindQuery(next)
+      runPreviewFind(next, { findNext: false, forward: true })
+    },
+    [runPreviewFind]
+  )
+
+  const moveFindMatch = useCallback(
+    (forward: boolean) => {
+      runPreviewFind(findQuery, { findNext: true, forward })
+    },
+    [findQuery, runPreviewFind]
   )
 
   const restartServer = useCallback(async () => {
@@ -264,23 +424,48 @@ export function PreviewPane({
     }
   }, [appendConsoleEntry, consoleState, copy, currentUrl, onRestartServer])
 
-  const toggleDevTools = useCallback(() => {
+  const toggleAnnotations = useCallback(() => {
+    const next = !annotationOverlayOpen
+
+    setAnnotationOverlayOpen(next)
+    appendConsoleEntry({
+      level: 1,
+      message: next ? 'Preview annotation overlay enabled.' : 'Preview annotation overlay hidden.'
+    })
+  }, [annotationOverlayOpen, appendConsoleEntry])
+
+  const toggleDebugOverlay = useCallback(() => {
     const webview = webviewRef.current
+    const nativeDevToolsOpen = Boolean(devtoolsOpen || webview?.isDevToolsOpened?.())
+    const next = !(debugOverlayOpen || nativeDevToolsOpen)
 
-    if (!webview?.openDevTools) {
-      return
-    }
+    setDebugOverlayOpen(next)
 
-    if (webview.isDevToolsOpened?.()) {
-      webview.closeDevTools?.()
+    if (webview?.openDevTools) {
+      if (next) {
+        webview.openDevTools()
+        setDevtoolsOpen(true)
+      } else {
+        webview.closeDevTools?.()
+        setDevtoolsOpen(false)
+      }
+    } else {
       setDevtoolsOpen(false)
-
-      return
     }
 
-    webview.openDevTools()
-    setDevtoolsOpen(true)
-  }, [])
+    if (next) {
+      consoleState.setOpen(true)
+    }
+
+    appendConsoleEntry({
+      level: 1,
+      message: next
+        ? devtoolsAvailable
+          ? 'Preview debug opened. Native DevTools requested and the in-pane debug overlay is visible.'
+          : 'Preview debug overlay opened. Native DevTools are unavailable for this preview engine.'
+        : 'Preview debug hidden.'
+    })
+  }, [appendConsoleEntry, consoleState, debugOverlayOpen, devtoolsAvailable, devtoolsOpen])
 
   useEffect(() => {
     if (!setTitlebarToolGroup) {
@@ -291,6 +476,13 @@ export function PreviewPane({
       ...(isWebPreview
         ? [
             {
+              active: annotationOverlayOpen,
+              icon: <Pencil className="size-3.5" />,
+              id: `${TITLEBAR_GROUP_ID}-annotate`,
+              label: annotationOverlayOpen ? 'Hide preview annotations' : 'Show preview annotations',
+              onSelect: toggleAnnotations
+            },
+            {
               active: consoleOpen,
               icon: <PreviewConsoleTitlebarIcon consoleState={consoleState} />,
               id: `${TITLEBAR_GROUP_ID}-console`,
@@ -298,11 +490,11 @@ export function PreviewPane({
               onSelect: () => consoleState.setOpen(open => !open)
             },
             {
-              active: devtoolsOpen,
+              active: debugOverlayOpen || devtoolsOpen,
               icon: <Bug />,
               id: `${TITLEBAR_GROUP_ID}-devtools`,
-              label: devtoolsOpen ? copy.hideDevTools : copy.openDevTools,
-              onSelect: toggleDevTools
+              label: debugOverlayOpen || devtoolsOpen ? 'Hide preview debug' : 'Show preview debug',
+              onSelect: toggleDebugOverlay
             }
           ]
         : [])
@@ -311,7 +503,18 @@ export function PreviewPane({
     setTitlebarToolGroup(TITLEBAR_GROUP_ID, tools)
 
     return () => setTitlebarToolGroup(TITLEBAR_GROUP_ID, [])
-  }, [consoleOpen, consoleState, copy, devtoolsOpen, isWebPreview, setTitlebarToolGroup, toggleDevTools])
+  }, [
+    annotationOverlayOpen,
+    consoleOpen,
+    consoleState,
+    copy,
+    debugOverlayOpen,
+    devtoolsOpen,
+    isWebPreview,
+    setTitlebarToolGroup,
+    toggleAnnotations,
+    toggleDebugOverlay
+  ])
 
   useEffect(() => {
     if (!consoleOpen) {
@@ -327,6 +530,53 @@ export function PreviewPane({
 
     return () => window.cancelAnimationFrame(handle)
   }, [consoleOpen])
+
+  useEffect(() => {
+    if (!findOpen) {
+      return
+    }
+
+    const handle = window.requestAnimationFrame(() => {
+      findInputRef.current?.focus()
+      findInputRef.current?.select()
+    })
+
+    return () => window.cancelAnimationFrame(handle)
+  }, [findOpen])
+
+  useEffect(() => {
+    if (!isWebPreview) {
+      return
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase()
+      const modifier = event.ctrlKey || event.metaKey
+
+      if (modifier && key === 'f') {
+        event.preventDefault()
+        openFindBar()
+
+        return
+      }
+
+      if (modifier && key === 'l') {
+        event.preventDefault()
+        focusAddressBar()
+
+        return
+      }
+
+      if ((modifier && key === 'r') || event.key === 'F5') {
+        event.preventDefault()
+        reloadPreview()
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [focusAddressBar, isWebPreview, openFindBar, reloadPreview])
 
   useEffect(() => {
     if (
@@ -502,7 +752,15 @@ export function PreviewPane({
     host.replaceChildren()
     webviewRef.current = null
     setCurrentUrl(target.url)
+    setAddressDraft(target.url)
+    setAnnotationOverlayOpen(false)
+    setDebugOverlayOpen(false)
+    setDevtoolsAvailable(false)
     setDevtoolsOpen(false)
+    setFindOpen(false)
+    setFindQuery('')
+    setFindStatus('')
+    setPreviewEngine(isWebPreview ? 'detecting' : 'local-file')
     setLoadError(null)
     consoleState.reset()
     setLoading(true)
@@ -514,10 +772,74 @@ export function PreviewPane({
     }
 
     const webview = document.createElement('webview') as PreviewWebview
-    webview.className = 'flex h-full w-full flex-1 bg-transparent'
-    webview.setAttribute('partition', 'persist:hermes-preview')
+    webview.className = 'h-full w-full bg-transparent'
+    webview.setAttribute('partition', webviewPartition)
     webview.setAttribute('src', target.url)
     webview.setAttribute('webpreferences', 'contextIsolation=yes,nodeIntegration=no,sandbox=yes')
+
+    const supportsElectronWebview =
+      typeof webview.reload === 'function' ||
+      typeof webview.reloadIgnoringCache === 'function' ||
+      typeof webview.openDevTools === 'function'
+
+    if (!supportsElectronWebview) {
+      const iframe = document.createElement('iframe') as HTMLIFrameElement & PreviewWebview
+
+      iframe.className = 'h-full w-full border-0 bg-background'
+      iframe.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen; microphone; camera')
+      iframe.setAttribute('referrerpolicy', 'no-referrer')
+      iframe.src = target.url
+
+      const reloadIframe = (cacheBust = false) => {
+        const nextUrl = new URL(iframe.src || target.url, window.location.href)
+
+        if (cacheBust) {
+          nextUrl.searchParams.set('__hermes_preview_reload', String(Date.now()))
+        }
+
+        iframe.src = nextUrl.toString()
+        setLoading(true)
+      }
+
+      iframe.reload = () => reloadIframe(false)
+      iframe.reloadIgnoringCache = () => reloadIframe(true)
+      iframe.getURL = () => iframe.src
+
+      const onIframeLoad = () => {
+        setLoading(false)
+        setLoadError(null)
+        setCurrentUrl(iframe.src || target.url)
+        setAddressDraft(iframe.src || target.url)
+      }
+
+      const onIframeError = () => {
+        setLoading(false)
+        setLoadError({ description: 'Browser iframe preview failed to load.', url: target.url })
+      }
+
+      iframe.addEventListener('load', onIframeLoad)
+      iframe.addEventListener('error', onIframeError)
+      host.appendChild(iframe)
+      webviewRef.current = iframe
+      setPreviewEngine('iframe-fallback')
+      appendConsoleEntry({
+        level: 1,
+        message: 'Browser preview fallback active; Electron webview console and DevTools are unavailable in browser mode.'
+      })
+
+      return () => {
+        iframe.removeEventListener('load', onIframeLoad)
+        iframe.removeEventListener('error', onIframeError)
+        host.replaceChildren()
+
+        if (webviewRef.current === iframe) {
+          webviewRef.current = null
+        }
+      }
+    }
+
+    setPreviewEngine('electron-webview')
+    setDevtoolsAvailable(typeof webview.openDevTools === 'function')
 
     const onConsole = (event: Event) => {
       const detail = event as Event & {
@@ -551,6 +873,7 @@ export function PreviewPane({
       if (detail.url) {
         setLoadError(null)
         setCurrentUrl(detail.url)
+        setAddressDraft(detail.url)
       }
     }
 
@@ -600,58 +923,291 @@ export function PreviewPane({
       webview.removeEventListener('did-stop-loading', onStop)
       webview.remove()
     }
-  }, [appendConsoleEntry, consoleState, copy, isWebPreview, target.url])
+  }, [appendConsoleEntry, consoleState, copy, isWebPreview, target.url, webviewPartition])
 
   return (
     <aside className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-transparent text-muted-foreground">
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {!embedded && (
+        {(!embedded || isWebPreview) && (
           <div className="pointer-events-none flex min-h-(--titlebar-height) items-center gap-1.5 border-b border-border/60 bg-background px-2 py-1">
-            <div className="min-w-0 flex-1">
+            <form
+              className="pointer-events-auto min-w-0 flex-1"
+              onSubmit={event => {
+                event.preventDefault()
+                navigatePreview(addressDraft)
+              }}
+            >
+              <label className="sr-only" htmlFor="preview-url">
+                Preview URL
+              </label>
               <Tip label={copy.openTarget(currentUrl)}>
-                <a
-                  className="pointer-events-auto inline max-w-full truncate text-left text-xs font-medium text-foreground underline-offset-4 decoration-current/20 transition-colors hover:text-primary hover:underline"
-                  href={currentUrl}
-                  rel="noreferrer"
-                  target="_blank"
-                >
-                  {previewLabel || copy.fallbackTitle}
-                </a>
+                <input
+                  aria-label="Preview URL"
+                  className="h-6 w-full min-w-0 rounded-sm border border-transparent bg-(--ui-editor-surface-background)/55 px-2 text-xs font-medium text-foreground outline-none transition-colors placeholder:text-muted-foreground/55 hover:border-(--ui-stroke-quaternary) focus:border-(--ui-stroke-secondary) focus:bg-background"
+                  id="preview-url"
+                  onBlur={() => setAddressDraft(currentUrl)}
+                  onChange={event => setAddressDraft(event.currentTarget.value)}
+                  placeholder="Search or enter URL"
+                  ref={addressInputRef}
+                  title={previewLabel || copy.fallbackTitle}
+                  value={addressDraft}
+                />
               </Tip>
+            </form>
+            {isWebPreview && (
+              <div aria-label="Preview browser controls" className="pointer-events-auto flex shrink-0 items-center gap-1">
+                <Tip label="Reload preview">
+                  <button
+                    aria-label="Reload preview"
+                    className="grid size-6 place-items-center rounded-sm border border-(--ui-stroke-quaternary) text-muted-foreground/85 transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+                    onClick={reloadPreview}
+                    type="button"
+                  >
+                    <RefreshCw className={cn('size-3', loading && 'animate-spin')} />
+                  </button>
+                </Tip>
+                <Tip label="Open preview in browser">
+                  <button
+                    aria-label="Open preview in browser"
+                    className="grid size-6 place-items-center rounded-sm border border-(--ui-stroke-quaternary) text-muted-foreground/85 transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+                    onClick={openPreviewExternally}
+                    type="button"
+                  >
+                    <ExternalLink className="size-3" />
+                  </button>
+                </Tip>
+                <Tip label="Find in preview (Ctrl/⌘+F)">
+                  <button
+                    aria-label="Find in preview"
+                    aria-pressed={findOpen}
+                    className={cn(
+                      'grid size-6 place-items-center rounded-sm border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                      findOpen
+                        ? 'border-(--ui-stroke-secondary) bg-(--chrome-action-hover) text-foreground'
+                        : 'border-(--ui-stroke-quaternary) text-muted-foreground/85 hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+                    )}
+                    onClick={openFindBar}
+                    type="button"
+                  >
+                    <Search className="size-3" />
+                  </button>
+                </Tip>
+              </div>
+            )}
+            {isWebPreview && (
+              <div aria-label="Preview responsive sizes" className="pointer-events-auto flex shrink-0 items-center gap-1">
+                <Tip label="Fit preview to pane">
+                  <button
+                    aria-label="Fit preview to pane"
+                    className={cn(
+                      'h-5 rounded-sm border px-1.5 text-[0.625rem] font-medium leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                      previewFrameWidth === null
+                        ? 'border-(--ui-stroke-secondary) bg-(--chrome-action-hover) text-foreground'
+                        : 'border-(--ui-stroke-quaternary) text-muted-foreground/85 hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+                    )}
+                    onClick={fitPreviewToPane}
+                    type="button"
+                  >
+                    Fit
+                  </button>
+                </Tip>
+                {PREVIEW_RATIO_PRESETS.map(preset => {
+                  const label = `${preset.label} ${preset.ratioLabel}`
+                  const active = activeRatioLabel === label
+
+                  return (
+                    <Tip key={preset.id} label={`Set preview viewport to ${label}`}>
+                      <button
+                        aria-label={`Set preview viewport to ${label}`}
+                        aria-pressed={active}
+                        className={cn(
+                          'h-5 rounded-sm border px-1.5 text-[0.625rem] font-medium leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                          active
+                            ? 'border-(--ui-stroke-secondary) bg-(--chrome-action-hover) text-foreground'
+                            : 'border-(--ui-stroke-quaternary) text-muted-foreground/85 hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+                        )}
+                        onClick={() => applyPreviewRatio(preset)}
+                        type="button"
+                      >
+                        {preset.ratioLabel}
+                      </button>
+                    </Tip>
+                  )
+                })}
+              </div>
+            )}
+            {isWebPreview && (
+              <div aria-label="Preview tools" className="pointer-events-auto flex shrink-0 items-center gap-1">
+                <Tip label={annotationOverlayOpen ? 'Hide preview annotations' : 'Show preview annotations'}>
+                  <button
+                    aria-label={annotationOverlayOpen ? 'Hide preview annotations' : 'Show preview annotations'}
+                    aria-pressed={annotationOverlayOpen}
+                    className={cn(
+                      'grid size-6 place-items-center rounded-sm border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                      annotationOverlayOpen
+                        ? 'border-sky-400/70 bg-sky-400/15 text-sky-200'
+                        : 'border-(--ui-stroke-quaternary) text-muted-foreground/85 hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+                    )}
+                    onClick={toggleAnnotations}
+                    type="button"
+                  >
+                    <Pencil className="size-3" />
+                  </button>
+                </Tip>
+                <Tip label={debugOverlayOpen || devtoolsOpen ? 'Hide preview debug' : 'Show preview debug'}>
+                  <button
+                    aria-label={debugOverlayOpen || devtoolsOpen ? 'Hide preview debug' : 'Show preview debug'}
+                    aria-pressed={debugOverlayOpen || devtoolsOpen}
+                    className={cn(
+                      'grid size-6 place-items-center rounded-sm border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring',
+                      debugOverlayOpen || devtoolsOpen
+                        ? 'border-amber-400/70 bg-amber-400/15 text-amber-200'
+                        : 'border-(--ui-stroke-quaternary) text-muted-foreground/85 hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+                    )}
+                    onClick={toggleDebugOverlay}
+                    type="button"
+                  >
+                    <Bug className="size-3" />
+                  </button>
+                </Tip>
+              </div>
+            )}
+          </div>
+        )}
+
+        {isWebPreview && findOpen && (
+          <div
+            className="pointer-events-auto flex min-h-9 items-center gap-1.5 border-b border-border/60 bg-background/95 px-2 py-1 text-xs shadow-sm"
+            data-preview-findbar=""
+          >
+            <Search className="size-3.5 shrink-0 text-muted-foreground" />
+            <label className="sr-only" htmlFor="preview-find-input">
+              Find in preview text
+            </label>
+            <input
+              aria-label="Find in preview text"
+              className="h-6 min-w-0 flex-1 rounded-sm border border-(--ui-stroke-quaternary) bg-(--ui-editor-surface-background)/65 px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/55 focus:border-(--ui-stroke-secondary) focus:bg-background"
+              id="preview-find-input"
+              onChange={event => updateFindQuery(event.currentTarget.value)}
+              onKeyDown={event => {
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  moveFindMatch(!event.shiftKey)
+                } else if (event.key === 'Escape') {
+                  event.preventDefault()
+                  closeFindBar()
+                }
+              }}
+              placeholder="Find in page"
+              ref={findInputRef}
+              value={findQuery}
+            />
+            <div className="hidden shrink-0 items-center rounded border border-(--ui-stroke-quaternary) px-1.5 py-0.5 font-mono text-[0.625rem] text-muted-foreground/75 sm:flex">
+              Ctrl/⌘ F
             </div>
+            <button
+              aria-label="Previous preview find match"
+              className="grid size-6 place-items-center rounded-sm border border-(--ui-stroke-quaternary) text-muted-foreground/85 transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+              onClick={() => moveFindMatch(false)}
+              type="button"
+            >
+              ↑
+            </button>
+            <button
+              aria-label="Next preview find match"
+              className="grid size-6 place-items-center rounded-sm border border-(--ui-stroke-quaternary) text-muted-foreground/85 transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+              onClick={() => moveFindMatch(true)}
+              type="button"
+            >
+              ↓
+            </button>
+            <button
+              aria-label="Close preview find"
+              className="grid size-6 place-items-center rounded-sm border border-(--ui-stroke-quaternary) text-muted-foreground/85 transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+              onClick={closeFindBar}
+              type="button"
+            >
+              <X className="size-3" />
+            </button>
+            {findStatus && <div className="min-w-0 truncate text-[0.6875rem] text-muted-foreground">{findStatus}</div>}
           </div>
         )}
 
         <div
-          className="pointer-events-auto relative min-h-0 flex-1 overflow-hidden bg-transparent"
+          className="pointer-events-auto relative min-h-0 flex-1 overflow-auto bg-transparent overscroll-contain [contain:paint]"
+          data-preview-viewport=""
           ref={previewContentRef}
         >
           <div
-            className={cn(
-              'absolute inset-0 flex bg-transparent',
-              (!isWebPreview || loadError) && 'pointer-events-none opacity-0'
+            className="relative h-full min-h-full max-w-none shrink-0 overflow-hidden bg-transparent"
+            data-preview-frame=""
+            style={previewFrameStyle}
+          >
+            <div
+              className={cn(
+                'absolute inset-0 flex bg-transparent',
+                (!isWebPreview || loadError) && 'pointer-events-none opacity-0'
+              )}
+              ref={hostRef}
+            />
+            {!isWebPreview && <LocalFilePreview reloadKey={localReloadKey} target={target} />}
+            {loadError && (
+              <PreviewLoadError
+                consoleHeight={consoleOpen ? consoleHeight : 0}
+                error={loadError}
+                onRestartServer={target.kind === 'url' && onRestartServer ? () => void restartServer() : undefined}
+                onRetry={reloadPreview}
+                restarting={restartingServer}
+              />
             )}
-            ref={hostRef}
-          />
-          {!isWebPreview && <LocalFilePreview reloadKey={localReloadKey} target={target} />}
-          {loadError && (
-            <PreviewLoadError
-              consoleHeight={consoleOpen ? consoleHeight : 0}
-              error={loadError}
-              onRestartServer={target.kind === 'url' && onRestartServer ? () => void restartServer() : undefined}
-              onRetry={reloadPreview}
-              restarting={restartingServer}
-            />
-          )}
 
-          {isWebPreview && consoleOpen && (
-            <PreviewConsolePanel
-              consoleBodyRef={consoleBodyRef}
-              consoleShouldStickRef={consoleShouldStickRef}
-              consoleState={consoleState}
-              startConsoleResize={startConsoleResize}
-            />
-          )}
+            {isWebPreview && annotationOverlayOpen && (
+              <div
+                aria-label="Preview annotation overlay active"
+                className="pointer-events-none absolute inset-0 z-10 overflow-hidden border border-sky-400/60 bg-sky-400/5 text-[0.625rem] font-semibold uppercase tracking-[0.12em] text-sky-100 shadow-[inset_0_0_0_1px_rgba(125,211,252,0.18)]"
+                data-preview-annotations=""
+              >
+                <div className="absolute left-3 top-3 rounded-sm border border-sky-300/50 bg-black/65 px-2 py-1 text-sky-100 shadow-lg">
+                  Annotation overlay active
+                </div>
+                <div className="absolute left-[18%] top-[18%] rounded-sm border border-sky-300/70 bg-black/70 px-1.5 py-0.5 text-sky-100">[1]</div>
+                <div className="absolute right-[18%] top-[26%] rounded-sm border border-sky-300/70 bg-black/70 px-1.5 py-0.5 text-sky-100">[2]</div>
+                <div className="absolute bottom-[24%] left-[46%] rounded-sm border border-sky-300/70 bg-black/70 px-1.5 py-0.5 text-sky-100">[3]</div>
+              </div>
+            )}
+
+            {isWebPreview && debugOverlayOpen && (
+              <div
+                aria-label="Preview debug overlay"
+                className="pointer-events-auto absolute right-3 top-3 z-30 w-72 max-w-[calc(100%-1.5rem)] rounded-md border border-amber-400/40 bg-black/80 p-3 text-[0.6875rem] text-amber-50 shadow-2xl backdrop-blur"
+                data-preview-debug-overlay=""
+              >
+                <div className="mb-2 flex items-center gap-2 text-[0.65rem] font-semibold uppercase tracking-[0.14em] text-amber-200">
+                  <Bug className="size-3" />
+                  Preview debug
+                </div>
+                <dl className="grid grid-cols-[4.75rem_1fr] gap-x-2 gap-y-1 font-mono text-[0.65rem] normal-case tracking-normal text-amber-50/85">
+                  <dt className="text-amber-200/70">Engine</dt>
+                  <dd>{previewEngine}</dd>
+                  <dt className="text-amber-200/70">Native</dt>
+                  <dd>{devtoolsAvailable ? 'DevTools available' : 'DevTools unavailable'}</dd>
+                  <dt className="text-amber-200/70">Frame</dt>
+                  <dd>{previewFrameWidth === null ? 'fit pane' : `${previewFrameWidth}px${activeRatioLabel ? ` (${activeRatioLabel})` : ''}`}</dd>
+                  <dt className="text-amber-200/70">URL</dt>
+                  <dd className="truncate" title={currentUrl}>{compactUrl(currentUrl)}</dd>
+                </dl>
+              </div>
+            )}
+
+            {isWebPreview && consoleOpen && (
+              <PreviewConsolePanel
+                consoleBodyRef={consoleBodyRef}
+                consoleShouldStickRef={consoleShouldStickRef}
+                consoleState={consoleState}
+                startConsoleResize={startConsoleResize}
+              />
+            )}
+          </div>
         </div>
       </div>
     </aside>

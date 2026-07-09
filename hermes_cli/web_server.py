@@ -15,6 +15,7 @@ import asyncio
 import atexit
 import base64
 import binascii
+from collections import deque
 import concurrent.futures
 import functools
 from dataclasses import dataclass
@@ -125,13 +126,53 @@ _log = logging.getLogger(__name__)
 # Per-channel subscriber registry used by /api/pub (PTY-side gateway → dashboard)
 # and /api/events (dashboard → browser sidebar).  Keyed by an opaque channel id
 # the chat tab generates on mount; entries auto-evict when the last subscriber
-# drops AND the publisher has disconnected.
+# drops AND the publisher has disconnected.  Subscribers are per-socket queues,
+# not raw WebSocket objects: each /api/events handler is the only coroutine that
+# sends on its socket, so replayed refresh-gap frames cannot race with live
+# broadcasts and reorder/corrupt the ASGI send stream.
 #
 # State lives on app.state (not module-level globals) so that asyncio.Lock is
 # created on the running event loop during lifespan startup.  A module-level
 # asyncio.Lock() binds to whatever loop was active at import time, which breaks
 # when the same module is used across TestClient instances or uvicorn reloads.
 # ---------------------------------------------------------------------------
+
+_EVENT_REPLAY_CAP = 512
+_EVENT_REPLAY_MAX_PAYLOAD_BYTES = 256 * 1024
+_EVENT_SUBSCRIBER_QUEUE_CAP = _EVENT_REPLAY_CAP * 2
+
+
+def _payload_replayable(payload: str) -> bool:
+    """Return whether a sidecar frame is small enough to retain for replay."""
+    return len(payload.encode("utf-8", "replace")) <= _EVENT_REPLAY_MAX_PAYLOAD_BYTES
+
+
+def _queue_event_for_subscriber(queue: "asyncio.Queue[str]", payload: str) -> None:
+    """Enqueue a frame for one subscriber without letting a slow tab grow RAM.
+
+    The browser reconnect path should prefer the most recent tool/progress
+    frames over stale ones.  If a tab stops draining its queue, drop the oldest
+    queued frame before adding the new one; the PTY byte stream and bounded
+    replay buffer still provide the durable chat transcript recovery path.
+    """
+    try:
+        queue.put_nowait(payload)
+        return
+    except asyncio.QueueFull:
+        pass
+
+    try:
+        queue.get_nowait()
+    except asyncio.QueueEmpty:
+        pass
+
+    try:
+        queue.put_nowait(payload)
+    except asyncio.QueueFull:
+        # Another producer won the race after we made room. Drop this frame;
+        # this sidecar channel is best-effort and must never stall the agent.
+        pass
+
 
 def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60) -> None:
     """Tick the cron scheduler from inside the desktop dashboard backend.
@@ -173,6 +214,8 @@ def _resolve_restart_drain_timeout() -> float:
 @asynccontextmanager
 async def _lifespan(app: "FastAPI"):
     app.state.event_channels = {}  # dict[str, set]
+    app.state.event_buffers = {}  # dict[str, deque[str]]
+    app.state.event_publishers = {}  # dict[str, int]
     app.state.event_lock = asyncio.Lock()
     app.state.pty_active_session_files = {}  # dict[str, Path]
     # Serializes chat-argv resolution so concurrent /api/pty connections
@@ -231,6 +274,24 @@ def _get_event_state(app: "FastAPI"):
         app.state.event_channels = {}
         app.state.event_lock = asyncio.Lock()
         return app.state.event_channels, app.state.event_lock
+
+
+def _get_event_buffers(app: "FastAPI"):
+    """Return channel -> recent publisher frames for refresh replay."""
+    try:
+        return app.state.event_buffers
+    except AttributeError:
+        app.state.event_buffers = {}
+        return app.state.event_buffers
+
+
+def _get_event_publishers(app: "FastAPI"):
+    """Return channel -> active /api/pub connection count."""
+    try:
+        return app.state.event_publishers
+    except AttributeError:
+        app.state.event_publishers = {}
+        return app.state.event_publishers
 
 
 def _get_chat_argv_lock(app: "FastAPI") -> asyncio.Lock:
@@ -441,9 +502,10 @@ def _is_accepted_host(host_header: str, bound_host: str) -> bool:
         host_only = h.rsplit(":", 1)[0] if ":" in h else h
     host_only = host_only.lower()
 
-    # 0.0.0.0 bind means operator explicitly opted into all-interfaces
-    # (requires --insecure per web_server.start_server). No Host-layer
-    # defence can protect that mode; rely on operator network controls.
+    # 0.0.0.0 bind means operator explicitly opted into all-interfaces.
+    # Host-layer filtering cannot distinguish the intended LAN/VPN hostname
+    # from another accepted interface name in that mode; rely on the auth gate
+    # (non-loopback binds always require auth) plus operator network controls.
     if bound_host in {"0.0.0.0", "::"}:
         return True
 
@@ -13783,12 +13845,24 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
 
 
 @app.get("/api/analytics/usage")
-async def get_usage_analytics(days: int = 30, profile: Optional[str] = None):
+async def get_usage_analytics(days: str = "30", profile: Optional[str] = None):
     from agent.insights import InsightsEngine
+
+    raw_days = str(days).strip().lower()
+    if raw_days in {"all", "all-time", "all_time"}:
+        period_days: Optional[int] = None
+        cutoff = 0
+    else:
+        try:
+            period_days = int(raw_days)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="days must be a positive integer or 'all'")
+        if period_days < 1:
+            raise HTTPException(status_code=400, detail="days must be a positive integer or 'all'")
+        cutoff = time.time() - (period_days * 86400)
 
     db = _open_session_db_for_profile(profile)
     try:
-        cutoff = time.time() - (days * 86400)
         cur = db._conn.execute("""
             SELECT date(started_at, 'unixepoch') as day,
                    SUM(input_tokens) as input_tokens,
@@ -13828,7 +13902,7 @@ async def get_usage_analytics(days: int = 30, profile: Optional[str] = None):
             FROM sessions WHERE started_at > ?
         """, (cutoff,))
         totals = dict(cur3.fetchone())
-        insights_report = InsightsEngine(db).generate(days=days)
+        insights_report = InsightsEngine(db).generate(days=period_days)
         skills = insights_report.get("skills", {
             "summary": {
                 "total_skill_loads": 0,
@@ -13843,7 +13917,7 @@ async def get_usage_analytics(days: int = 30, profile: Optional[str] = None):
             "daily": daily,
             "by_model": by_model,
             "totals": totals,
-            "period_days": days,
+            "period_days": period_days,
             "skills": skills,
             # Per-tool-name call counts (already computed by InsightsEngine);
             # the desktop Capabilities page aggregates these per toolset.
@@ -14191,9 +14265,9 @@ def _ws_client_is_allowed(ws: "WebSocket") -> bool:
     don't want LAN hosts guessing tokens.
 
     Explicit non-loopback bind (``--host 0.0.0.0``, ``--host ::``, or a
-    specific address such as a Tailscale/LAN IP, always with
-    ``--insecure``): allow any peer. The operator explicitly opted into
-    non-loopback exposure, so the loopback-only peer restriction does not
+    specific address such as a Tailscale/LAN IP): allow any peer once the
+    dashboard auth gate has accepted the request. The operator explicitly
+    opted into non-loopback exposure, so the loopback-only peer restriction does not
     apply. DNS-rebinding is still blocked by the Host/Origin guard in
     :func:`_ws_host_origin_is_allowed`, which mirrors the HTTP layer and
     requires the Host header to match the bound interface — the same
@@ -14211,7 +14285,7 @@ def _ws_client_is_allowed(ws: "WebSocket") -> bool:
         return True
     # Any explicit non-loopback bind (0.0.0.0, ::, or a specific LAN /
     # Tailscale address) means the operator opted into non-loopback
-    # access via --insecure.  The loopback-only peer gate only applies to
+    # access.  The loopback-only peer gate only applies to
     # an actual loopback bind; otherwise the WS handshake is rejected even
     # though same-bind HTTP requests pass _is_accepted_host.
     bound_host = (getattr(app.state, "bound_host", "") or "").strip().lower()
@@ -14636,18 +14710,30 @@ def _build_sidecar_url(channel: str) -> Optional[str]:
 
 
 async def _broadcast_event(app: Any, channel: str, payload: str) -> None:
-    """Fan out one publisher frame to every subscriber on `channel`."""
-    event_channels, event_lock = _get_event_state(app)
-    async with event_lock:
-        subs = list(event_channels.get(channel, ()))
+    """Fan out one publisher frame to every subscriber on `channel`.
 
-    for sub in subs:
-        try:
-            await sub.send_text(payload)
-        except Exception:
-            # Subscriber went away mid-send; the /api/events finally clause
-            # will remove it from the registry on its next iteration.
-            _log.warning("broadcast send failed for subscriber on %s", channel, exc_info=True)
+    The browser can refresh while the PTY child is still streaming.  During that
+    gap xterm output is safe (PtySession has its own byte ring buffer), but the
+    structured sidecar channel would otherwise drop tool/progress/reasoning
+    events emitted with no subscriber attached. Keep a small per-channel replay
+    buffer so the reloaded sidebar catches up before receiving live frames.
+
+    Each subscriber owns its WebSocket sends via an asyncio.Queue.  This avoids
+    concurrent `send_text()` calls when a fresh subscriber is replaying buffered
+    frames while `/api/pub` receives a live frame.
+    """
+    event_channels, event_lock = _get_event_state(app)
+    event_buffers = _get_event_buffers(app)
+    async with event_lock:
+        if _payload_replayable(payload):
+            buf = event_buffers.setdefault(
+                channel,
+                deque(maxlen=_EVENT_REPLAY_CAP),
+            )
+            buf.append(payload)
+        subs = list(event_channels.get(channel, ()))
+        for sub in subs:
+            _queue_event_for_subscriber(sub, payload)
 
 
 def _channel_or_close_code(ws: WebSocket) -> Optional[str]:
@@ -15509,11 +15595,28 @@ async def pub_ws(ws: WebSocket) -> None:
 
     await ws.accept()
 
+    event_channels, event_lock = _get_event_state(ws.app)
+    event_publishers = _get_event_publishers(ws.app)
+    event_buffers = _get_event_buffers(ws.app)
+    async with event_lock:
+        event_publishers[channel] = int(event_publishers.get(channel, 0)) + 1
+
     try:
         while True:
             await _broadcast_event(ws.app, channel, await ws.receive_text())
     except WebSocketDisconnect:
         pass
+    finally:
+        async with event_lock:
+            next_count = int(event_publishers.get(channel, 0)) - 1
+            if next_count > 0:
+                event_publishers[channel] = next_count
+            else:
+                event_publishers.pop(channel, None)
+
+            if not event_channels.get(channel):
+                event_channels.pop(channel, None)
+                event_buffers.pop(channel, None)
 
 
 @app.websocket("/api/events")
@@ -15537,10 +15640,20 @@ async def events_ws(ws: WebSocket) -> None:
 
     await ws.accept()
 
+    queue: "asyncio.Queue[str]" = asyncio.Queue(maxsize=_EVENT_SUBSCRIBER_QUEUE_CAP)
     event_channels, event_lock = _get_event_state(ws.app)
+    event_buffers = _get_event_buffers(ws.app)
+    event_publishers = _get_event_publishers(ws.app)
     async with event_lock:
-        event_channels.setdefault(channel, set()).add(ws)
+        for payload in event_buffers.get(channel, ()):
+            _queue_event_for_subscriber(queue, payload)
+        event_channels.setdefault(channel, set()).add(queue)
 
+    async def _send_loop() -> None:
+        while True:
+            await ws.send_text(await queue.get())
+
+    sender = asyncio.create_task(_send_loop())
     try:
         while True:
             # Subscribers don't speak — the receive() just blocks until
@@ -15550,14 +15663,27 @@ async def events_ws(ws: WebSocket) -> None:
     except WebSocketDisconnect:
         pass
     finally:
+        sender.cancel()
+        try:
+            await sender
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            # The receive side is already disconnecting; a concurrent send-side
+            # close is expected and should not mask cleanup.
+            _log.debug("/api/events sender stopped for %s", channel, exc_info=True)
+
         async with event_lock:
             subs = event_channels.get(channel)
 
             if subs is not None:
-                subs.discard(ws)
+                subs.discard(queue)
 
                 if not subs:
                     event_channels.pop(channel, None)
+
+            if not event_channels.get(channel) and not event_publishers.get(channel):
+                event_buffers.pop(channel, None)
 
 
 def _normalise_prefix(raw: Optional[str]) -> str:

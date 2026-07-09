@@ -44,12 +44,30 @@ def pty_client(monkeypatch, _isolate_hermes_home):
 
     import hermes_cli.web_server as ws
 
+    prev_auth_required = getattr(ws.app.state, "auth_required", None)
+    prev_bound_host = getattr(ws.app.state, "bound_host", None)
+    prev_bound_port = getattr(ws.app.state, "bound_port", None)
+
     monkeypatch.setattr(ws, "_DASHBOARD_EMBEDDED_CHAT_ENABLED", True)
     monkeypatch.setattr(ws.PtyBridge, "spawn", _OneFrameBridge.spawn)
+    ws.app.state.auth_required = False
+    # Starlette's TestClient uses Host: testserver for WebSocket handshakes.
+    # Pin the bound host to that synthetic test host so these focused PTY tests
+    # are isolated from dashboard-auth tests that mutate the shared app state.
+    ws.app.state.bound_host = "testserver"
+    ws.app.state.bound_port = 80
+    ws.app.state.event_channels = {}
+    ws.app.state.event_buffers = {}
+    ws.app.state.event_publishers = {}
     ws.app.state.pty_active_session_files = {}
 
-    client = TestClient(ws.app)
-    return ws, client, ws._SESSION_TOKEN
+    client = TestClient(ws.app, base_url="http://127.0.0.1:9119")
+    try:
+        yield ws, client, ws._SESSION_TOKEN
+    finally:
+        ws.app.state.auth_required = prev_auth_required
+        ws.app.state.bound_host = prev_bound_host
+        ws.app.state.bound_port = prev_bound_port
 
 
 def _url(token: str, **params: str) -> str:
@@ -129,6 +147,47 @@ def test_fresh_param_ignores_channel_active_session_file(pty_client, monkeypatch
     assert captured["resume"] is None
     assert captured["active_session_file"] == str(active_file)
     assert not active_file.exists()
+
+
+def test_event_subscriber_replays_frames_published_during_refresh_gap(pty_client):
+    """A refreshed sidebar catches up with PTY events emitted while detached.
+
+    The PTY byte stream already replays via PtySession's ring buffer. The
+    structured sidecar (/api/pub -> /api/events) needs its own short replay
+    buffer, otherwise a hard browser refresh can reattach the terminal but lose
+    the live tool/progress/thinking events that drive the sidebar animation.
+    """
+    _ws, client, token = pty_client
+    channel = "event-replay-chan"
+    frame_1 = '{"jsonrpc":"2.0","method":"event","params":{"type":"tool.start"}}'
+    frame_2 = '{"jsonrpc":"2.0","method":"event","params":{"type":"tool.complete"}}'
+
+    with client.websocket_connect(f"/api/pub?token={token}&channel={channel}") as pub:
+        # Simulate the refresh gap: the PTY-side publisher remains connected and
+        # emits while the browser-side /api/events subscriber is absent.
+        pub.send_text(frame_1)
+
+        with client.websocket_connect(f"/api/events?token={token}&channel={channel}") as events:
+            assert events.receive_text() == frame_1
+
+            pub.send_text(frame_2)
+            assert events.receive_text() == frame_2
+
+
+def test_event_replay_skips_oversized_frames(pty_client, monkeypatch):
+    """Refresh replay is bounded by bytes as well as frame count."""
+    ws, client, token = pty_client
+    monkeypatch.setattr(ws, "_EVENT_REPLAY_MAX_PAYLOAD_BYTES", 32)
+    channel = "event-replay-size-chan"
+    oversized = "x" * 128
+    small = "ok"
+
+    with client.websocket_connect(f"/api/pub?token={token}&channel={channel}") as pub:
+        pub.send_text(oversized)
+        pub.send_text(small)
+
+        with client.websocket_connect(f"/api/events?token={token}&channel={channel}") as events:
+            assert events.receive_text() == small
 
 
 def test_child_eof_closes_socket_and_bridge(pty_client, monkeypatch):
