@@ -58,6 +58,7 @@ from agent.model_metadata import (
 )
 from agent.process_bootstrap import _install_safe_stdio
 from agent.prompt_caching import apply_anthropic_cache_control
+from agent import run_trace as run_trace_mod
 from agent.retry_utils import (
     adaptive_rate_limit_backoff,
     is_zai_coding_overload_error,
@@ -613,6 +614,7 @@ def run_conversation(
     truncated_response_parts: List[str] = []
     compression_attempts = 0
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
+    _run_trace = None
 
     # Per-turn tally of consecutive successful credential-pool token refreshes,
     # keyed by (provider, pool-entry-id). A persistent upstream 401 lets
@@ -634,6 +636,12 @@ def run_conversation(
             effective_task_id=effective_task_id,
             should_review_memory=_should_review_memory,
         )
+
+    _run_trace = run_trace_mod.start_trace_for_turn(
+        agent,
+        turn_id=turn_id,
+        task_id=effective_task_id,
+    )
 
     while (api_call_count < agent.max_iterations and agent.iteration_budget.remaining > 0) or agent._budget_grace_call:
         # Reset per-turn checkpoint dedup so each iteration can take one snapshot
@@ -4685,6 +4693,11 @@ def run_conversation(
                     except Exception:
                         pass
 
+                run_trace_mod.record_tool_batch(
+                    _run_trace,
+                    assistant_message.tool_calls,
+                    status="requested",
+                )
                 agent._execute_tool_calls(assistant_message, messages, effective_task_id, api_call_count)
 
                 if agent._tool_guardrail_halt_decision is not None:
@@ -5291,7 +5304,7 @@ def run_conversation(
     # (god-file decomposition Phase 1 step 4). Behavior-neutral: the assembled
     # result dict is returned exactly as before.
     from agent.turn_finalizer import finalize_turn
-    return finalize_turn(
+    _result = finalize_turn(
         agent,
         final_response=final_response,
         api_call_count=api_call_count,
@@ -5306,6 +5319,24 @@ def run_conversation(
         _should_review_memory=_should_review_memory,
         _turn_exit_reason=_turn_exit_reason,
     )
+
+    # Metadata-only run traces are observe-only: failures while writing them
+    # are swallowed by the helper and must never affect turn finalization.  Write
+    # after finalize_turn so max-iteration summaries, cleanup errors, and final
+    # result metadata are reflected without persisting any response text.
+    _trace_status = (
+        "interrupted" if _result.get("interrupted") else
+        "failed" if _result.get("failed") or _result.get("cleanup_errors") else
+        "completed" if _result.get("completed") else
+        "partial"
+    )
+    run_trace_mod.finish_trace_for_turn(
+        _run_trace,
+        status=_trace_status,
+        exit_reason=_result.get("turn_exit_reason") or _turn_exit_reason,
+        api_call_count=int(_result.get("api_calls") or api_call_count or 0),
+    )
+    return _result
 
 
 
